@@ -14,11 +14,8 @@ enum LaunchPreloader {
 
     /// 并发预热两源发现页第一页（听友FM / 悦听）。
     static func run(container: AppContainer) async {
-        async let a: Void = warm(container, SourceRegistry.TINGYOU, "recommend")
-        async let b: Void = warm(container, SourceRegistry.YTYSXS, "yanqing")
-        // v2.4.1：每日一次拉取悦听远程索引（新书无需等发版，失败静默回退随包）。
-        async let d: Void = YtysxsIndexUpdater.refreshIfNeeded()
-        _ = await (a, b, d)
+        // 橘听：只预热听友推荐页。
+        await warm(container, SourceRegistry.TINGYOU, "recommend")
     }
 
     private static func warm(_ container: AppContainer,

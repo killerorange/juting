@@ -5,7 +5,7 @@ import UIKit
 /// 不引入 WidgetKit 扩展（避免 unsigned IPA 自签链路新增 target 的签名风险）。
 /// 快捷项：继续收听（最近书名）、搜索。点击通过 URL scheme 路由到 App。
 enum HomeShortcuts {
-    static let scheme = "tingshu://"
+    static let scheme = "juting://"
     static let actionResume = "\(scheme)resume"
     static let actionSearch = "\(scheme)search"
 

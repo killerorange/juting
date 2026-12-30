@@ -197,14 +197,7 @@ final class SourceEnabledStore {
     ///（与 PC 端 v1.1.13 音源清单对齐：tingyou / bili / yitingshu）。
     /// v2.0.2 · 悦听（ytysxs）重新接入，2 → 3 源（本地索引搜索，参与聚合）。
     /// 听友FM网站（tingyou_web）已从搜索聚合移除；常量/适配器/路由保留供儿童源与存量书架。
-    static let searchSources: [String] = [
-        SourceRegistry.TINGYOU,
-        SourceRegistry.BILI,
-        SourceRegistry.YTYSXS,
-        SourceRegistry.CHILDREN,
-        SourceRegistry.QINGTING,
-        SourceRegistry.XM_RSS, SourceRegistry.LIZHI_RSS,
-    ]
+    static let searchSources: [String] = [SourceRegistry.TINGYOU] // 橘听：搜索只走听友
 
     func isEnabled(_ src: String) -> Bool {
         defaults.object(forKey: "\(kPrefix)\(src)") == nil
@@ -219,14 +212,14 @@ final class SourceEnabledStore {
     /// v2.2.6：再经 SourceRegistry.visible 按启动授权快照剔除未授权的
     /// 唔语蜻蜓FM（静态 searchSources 清单本身保持不变，供旧守卫校验）。
     func enabledSearchSources() -> [String] {
-        SourceRegistry.visible(RemoteSources.shared.current?.ordered(discover: false) ?? Self.searchSources).filter { isEnabled($0) }
+        SourceRegistry.visible(Self.searchSources).filter { isEnabled($0) }
     }
 
     /// build 22 · 对齐安卓 toggleSource：带「至少保留一个」保护的定向设置。
     /// 关闭最后一个启用的搜索源时拒绝（返回 false，状态不变）；「导入」不受此保护。
     @discardableResult
     func setEnabledGuarded(_ src: String, _ enabled: Bool) -> Bool {
-        let active = RemoteSources.shared.current?.ordered(discover: false) ?? Self.searchSources
+        let active = Self.searchSources
         if !enabled && active.contains(src) {
             let otherEnabled = active.contains { $0 != src && isEnabled($0) }
             if !otherEnabled { return false } // 最后一个启用源，禁止关闭

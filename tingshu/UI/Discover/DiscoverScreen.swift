@@ -12,13 +12,12 @@ import SwiftData
 /// 分支（≤8 条自然高度 / >8 条 ScrollView 160pt）删除，聚焦判定隔离在叶子视图。
 /// 搜索框：聚合全部启用音源（AggregateSearcher，与搜索页同一套逻辑）。
 struct DiscoverScreen: View {
-    @AppStorage(RemoteSources.revisionKey) private var revision = 0
     @Environment(\.appContainer) private var appContainer
     @State private var viewModel = DiscoverViewModel()
     /// v2.5.6：默认音源改 B站，分类落其「热门推荐」（hot）。
-    @State private var selectedCategoryId = "hot"
+    @State private var selectedCategoryId = "recommend"
     /// v2.4.7 · 三段式：一级分段 id（榜单/评书/小说…），切换时二级 chip 与列表同步刷新。
-    @State private var selectedGroupId = "recommend"
+    @State private var selectedGroupId = "rank"
     /// v2.5.6 · 胶囊文案跟随所选二级分类：key = 段 id（悦听分类段用 group.id），
     /// value = 用户手动选中的二级分类名。未选中时胶囊显示段名，选中后显示分类名；
     /// 切源时整体清空。悦听「推荐」胶囊固定文案，不写此字典。
@@ -61,7 +60,7 @@ struct DiscoverScreen: View {
     /// build 21 · 反馈 5（Bug C）：逐源容错搜索——失败源收集并如实提示，不拖垮整体
     @State private var failedSources: [String] = []
     /// v2.5.0 · 发现页四色胶囊：音源蓝，分段依次为青/紫/橙（超出循环）。
-    private static let capsuleColors: [Color] = [.teal, .purple, .orange, .blue]
+    private static let capsuleColors: [Color] = [.orange] // 橘听：单一橙色强调
     private func capsuleColor(at index: Int) -> Color {
         Self.capsuleColors[index % Self.capsuleColors.count]
     }
@@ -81,7 +80,7 @@ struct DiscoverScreen: View {
     ///（零重渲染，不打断进行中的 NavigationLink 行激活）。历史区块显隐改由
     /// keyword 驱动（见 history 声明处注释）。
     /// 浏览区当前音源（听友FM / B站 / 悦听），v2.5.6 默认 B站（站点数据实时变化）
-    @State private var browseSource = SourceRegistry.BILI
+    @State private var browseSource = SourceRegistry.TINGYOU // 橘听：锁定听友
 
     let onOpenAlbum: (Int64) -> Void
     let onOpenPlayer: () -> Void
@@ -167,7 +166,7 @@ struct DiscoverScreen: View {
                 //（真机反馈：搜索框整体上移、压缩顶部空白）。
                 // v2.0.1 · 需求 3：搜索框留白与间距放大 1.5 倍（4→6 / 12→18 / 圆角 10→14）
                 .padding(.vertical, 6)
-                .background(Color(.systemGray6))
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
                 .clipShape(RoundedRectangle(cornerRadius: 14))
                 .padding(.horizontal)
                 .padding(.vertical, 6)
@@ -219,7 +218,6 @@ struct DiscoverScreen: View {
                 history = historyStore.all
                 syncSources()
             }
-            .onChange(of: revision) { _, _ in syncSources(reload: true) }
         }
         // v1.4.2 · 悦听安全验证迁移 → build 45 · 反馈 3：悦听（ytysxs）全链摘除——
         // verifyHint / verify sheet / AntibotException 闭环整体删除
@@ -387,7 +385,7 @@ struct DiscoverScreen: View {
                 Text("\(failedSources.joined(separator: "、"))暂不可用")
                     .font(.footnote).foregroundStyle(.secondary)
                 Spacer()
-                Button("重试失败音源") { retrySources() }.buttonStyle(.borderless)
+                Button("重试") { retrySources() }.buttonStyle(.borderless)
             }
             .frame(minHeight: 44)
         }
@@ -477,37 +475,6 @@ struct DiscoverScreen: View {
             // v2.5.0 · 四色胶囊标签：音源蓝 / 分段青紫橙，四个菜单整组居中，
             // 字号与搜索提示一致（.body），间距 10pt，文字与箭头 6pt。
             HStack(spacing: 10) {
-                Menu {
-                    ForEach(browseSources, id: \.id) { src in
-                        Button {
-                            switchBrowseSource(src.id)
-                        } label: {
-                            if src.id == browseSource {
-                                Label(src.name, systemImage: "checkmark")
-                            } else {
-                                Text(src.name)
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Text(browseSourceName)
-                            .font(.body)
-                            .fontWeight(.semibold)
-                        Image(systemName: "chevron.down")
-                            .font(.footnote)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.blue.opacity(0.12))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8)
-                            .stroke(Color.blue.opacity(0.35), lineWidth: 0.5)
-                    )
-                    .foregroundStyle(Color.blue)
-                }
-                .fixedSize()
                 // v2.5.5：悦听一级只留「推荐 / 分类」两胶囊，连同音源共 3 项，
                 // 沿用四色胶囊样式（居中 / fixedSize / 不滚动），不再超屏。
                 if browseSource == SourceRegistry.YTYSXS {
@@ -531,13 +498,13 @@ struct DiscoverScreen: View {
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(Color.teal.opacity(0.12))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .background(Color.orange.opacity(0.12))
+                        .clipShape(Capsule())
                         .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(Color.teal.opacity(selectedCategoryId == "hot" ? 0.5 : 0.3), lineWidth: 0.5)
+                            Capsule()
+                                .stroke(Color.orange.opacity(selectedCategoryId == "hot" ? 0.5 : 0.3), lineWidth: 0.5)
                         )
-                        .foregroundStyle(Color.teal)
+                        .foregroundStyle(Color.orange)
                     }
                     .fixedSize()
                     // v2.5.6：分类胶囊单级扁平 10 个详细类（去掉原嵌套 Menu 的三级结构），
@@ -569,13 +536,13 @@ struct DiscoverScreen: View {
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(Color.teal.opacity(0.12))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .background(Color.orange.opacity(0.12))
+                        .clipShape(Capsule())
                         .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(Color.teal.opacity(selectedCategoryId != "hot" ? 0.5 : 0.3), lineWidth: 0.5)
+                            Capsule()
+                                .stroke(Color.orange.opacity(selectedCategoryId != "hot" ? 0.5 : 0.3), lineWidth: 0.5)
                         )
-                        .foregroundStyle(Color.teal)
+                        .foregroundStyle(Color.orange)
                     }
                     .fixedSize()
                 } else {
@@ -612,9 +579,9 @@ struct DiscoverScreen: View {
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
                             .background(capsuleColor(at: index).opacity(0.12))
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            .clipShape(Capsule())
                             .overlay(
-                                RoundedRectangle(cornerRadius: 8)
+                                Capsule()
                                     .stroke(capsuleColor(at: index).opacity(selectedGroupId == group.id ? 0.5 : 0.3), lineWidth: 0.5)
                             )
                             .foregroundStyle(capsuleColor(at: index))
@@ -728,7 +695,7 @@ struct DiscoverScreen: View {
                 searchResults = []
                 failedSources = []
                 isSearching = false
-                searchError = "请先在「我的 → 音源管理」启用音源"
+                searchError = "搜索暂时不可用，请稍后重试"
                 return
             }
             // build 51 · P1-1（质检必修）：增量回填——先到的源先上屏
@@ -742,7 +709,7 @@ struct DiscoverScreen: View {
             failedSources = outcome.failedSourceNames
             isSearching = false
             if outcome.allFailed {
-                searchError = "所有已启用的音源均不可用"
+                searchError = "听友暂时连接不上，请稍后重试"
             }
         }
     }

@@ -192,25 +192,17 @@ actor APIClient {
     /// 永久固化会误伤（换网络后主域可能恢复，fallback 反而失效）。
     private var sessionPreferredBase: String?
     private var preferredUntil = Date.distantPast
-    private static let cloud = "children-audio/v2"
 
     /// 端点候选顺序：会话内已验证可用的优先，其后按配置顺序（主域 → fallback）。
     /// 配置来自 SourceConfigStore（云函数下发，冷启动刷新；失败用内置基线）。
     private func orderedBases() -> [String] {
-        // 已安装用户可能保留迁移前的配置，旧接口重定向时会丢失 POST 请求体。
-        let retired = Set(["tingyou.fm", "tingyoufm.com"])
-        var all = SourceConfigStore.current.bases.filter {
-            !retired.contains(URL(string: $0)?.host?.lowercased() ?? "")
-        }
-        if all.isEmpty { all.append(SourceConfigBaseline.apiBase) }
-        all.append(Self.cloud)
-        guard Date() < preferredUntil, let pref = sessionPreferredBase, all.contains(pref) else { return all }
-        return [pref] + all.filter { $0 != pref }
+        // 橘听：只直连听友官方接口，不走作者云函数/CloudBase fallback。
+        [Self.baseURL]
     }
 
     /// 合并请求头：配置文件头（含 x-listening-timezone）为基线，调用方指定的覆盖。
     private func mergedHeaders(_ extra: [String: String]) -> [String: String] {
-        var h = SourceConfigStore.current.headers
+        var h: [String: String] = ["x-listening-timezone": "Asia/Shanghai"]
         for (k, v) in extra { h[k] = v }
         return h
     }
@@ -229,27 +221,21 @@ actor APIClient {
             if attempt == bases.count {
                 try await Task.sleep(for: .milliseconds(500))
             }
-            let cloud = base == Self.cloud
-            var req: URLRequest
-            if cloud {
-                req = try TingyouWebAdapter.nativeRequest(path: path, queries: queries)
-            } else {
-                guard var comps = URLComponents(string: base + path) else { continue }
-                if !queries.isEmpty {
-                    comps.queryItems = queries.map { URLQueryItem(name: $0.key, value: $0.value) }
-                }
-                guard let url = comps.url else { continue }
-                req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
-                                 timeoutInterval: attempt == 0 ? 3 : 5)
-                for (k, v) in mergedHeaders([:]) { req.setValue(v, forHTTPHeaderField: k) }
+            guard var comps = URLComponents(string: base + path) else { continue }
+            if !queries.isEmpty {
+                comps.queryItems = queries.map { URLQueryItem(name: $0.key, value: $0.value) }
             }
+            guard let url = comps.url else { continue }
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
+                                 timeoutInterval: 10 // 橘听单基址：给足冷启动 TLS 时间)
+            for (k, v) in mergedHeaders([:]) { req.setValue(v, forHTTPHeaderField: k) }
             req.httpMethod = method
             req.httpBody = body
             for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
             let data: Data
             let response: URLResponse
             do {
-                (data, response) = try await (cloud ? gatewaySession : session).data(for: req)
+                (data, response) = try await session.data(for: req)
             } catch {
                 try Task.checkCancellation()
                 if (error as? URLError)?.code == .cancelled { throw error }
