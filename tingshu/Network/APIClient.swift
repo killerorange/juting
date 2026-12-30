@@ -227,7 +227,7 @@ actor APIClient {
             }
             guard let url = comps.url else { continue }
             var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
-                                 timeoutInterval: 10 // 橘听单基址：给足冷启动 TLS 时间)
+                                 timeoutInterval: 10)
             for (k, v) in mergedHeaders([:]) { req.setValue(v, forHTTPHeaderField: k) }
             req.httpMethod = method
             req.httpBody = body
