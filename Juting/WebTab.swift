@@ -1,6 +1,7 @@
 import SwiftUI
 import WebKit
 import UIKit
+import AVFoundation
 
 /// 一栏网页的长期持有者：WKWebView 实例只创建一次，
 /// 切栏、视图重建都不销毁它，播放和页面状态得以保留。
@@ -10,22 +11,30 @@ final class WebTabModel: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     @Published var progress: Double = 0
     @Published var isLoading: Bool = false
     @Published var errorMessage: String?
+    /// 已打开过页面后加载失败的轻量提示（胶囊条），不盖全屏错误页。
+    @Published var bannerMessage: String?
+    private var bannerWorkItem: DispatchWorkItem?
 
     let webView: WKWebView
     private let homeURL: URL
     private var progressObservation: NSKeyValueObservation?
     private var hasLoadedOnce = false
+    private let audioHandler: WeakScriptHandler
 
     /// 站内但不开放的路径：影视 / 短剧 / 聊天。
     private static let blockedPaths = ["/movie", "/short-drama", "/chat"]
 
     init(homeURL: URL) {
         self.homeURL = homeURL
+        let handler = WeakScriptHandler()
+        self.audioHandler = handler
 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
+        // 网页开始/暂停播放时通知原生激活/释放音频会话，锁屏不断播靠它。
+        config.userContentController.add(handler, name: "jutingAudio")
         config.userContentController.addUserScript(
             WKUserScript(source: InjectionScript.source,
                          injectionTime: .atDocumentStart,
@@ -34,6 +43,7 @@ final class WebTabModel: NSObject, ObservableObject, WKNavigationDelegate, WKUID
 
         webView = WKWebView(frame: .zero, configuration: config)
         super.init()
+        audioHandler.delegate = self
 
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -43,7 +53,7 @@ final class WebTabModel: NSObject, ObservableObject, WKNavigationDelegate, WKUID
 
         // 下拉刷新直接挂在网页的 scrollView 上（SwiftUI refreshable 对 WKWebView 无效）。
         let refresh = UIRefreshControl()
-        refresh.tintColor = UIColor(red: 0.96, green: 0.45, blue: 0.08, alpha: 1)
+        refresh.tintColor = .jutingOrange
         refresh.addTarget(self, action: #selector(handleRefresh), for: .valueChanged)
         webView.scrollView.refreshControl = refresh
 
@@ -70,6 +80,39 @@ final class WebTabModel: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         } else {
             webView.reload()
         }
+    }
+
+    /// 再点当前底栏时回顶部：只滚不重载，不打断播放。
+    func scrollToTop() {
+        webView.scrollView.setContentOffset(
+            CGPoint(x: 0, y: -webView.scrollView.adjustedContentInset.top),
+            animated: true)
+    }
+
+    /// 网页音频播放状态（JS 桥回调）：播放时激活音频会话保后台/锁屏，
+    /// 暂停时释放并通知其他 App 恢复。
+    func handleAudioState(_ state: String) {
+        let session = AVAudioSession.sharedInstance()
+        if state == "playing" {
+            try? session.setCategory(.playback, mode: .default)
+            try? session.setActive(true)
+        } else {
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
+    /// 网页进程被系统回收（内存压力）时自动重载，不留白屏。
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        hasLoadedOnce = false
+        webView.reload()
+    }
+
+    private func showBanner(_ message: String) {
+        bannerMessage = message
+        bannerWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.bannerMessage = nil }
+        bannerWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
     }
 
     private func endRefreshing() {
@@ -196,9 +239,12 @@ final class WebTabModel: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         // 导航被拦截 / 主动取消会触发的错误不算失败。
         if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return }
         if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 { return }
-        // 已经打开过页面时不盖错误页，免得把正在听的页面遮住。
         if !hasLoadedOnce {
             errorMessage = "检查一下网络，再点重试。\n（\(nsError.localizedDescription)）"
+        } else {
+            // 已经打开过页面时只给胶囊提示，不盖住正在听的页面；
+            // 下拉刷新或点链接可重试。
+            showBanner("页面没加载出来，下拉刷新试试")
         }
     }
 
@@ -206,38 +252,55 @@ final class WebTabModel: NSObject, ObservableObject, WKNavigationDelegate, WKUID
 
     private func topViewController() -> UIViewController? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        var top = scenes.flatMap { $0.windows }.first { $0.isKeyWindow }?.rootViewController
+        let windows = scenes.flatMap { $0.windows }
+        let window = windows.first { $0.isKeyWindow }
+            ?? windows.first { !$0.isHidden && $0.alpha > 0 }
+        var top = window?.rootViewController
         while let presented = top?.presentedViewController {
             top = presented
         }
         return top
     }
 
+    /// 呈现网页弹窗；已有弹窗在呈现时延后重试，避免 UIKit 报错丢回调。
+    private func present(_ alert: UIAlertController, attempt: Int = 0,
+                         fallback: @escaping () -> Void) {
+        guard let presenter = topViewController() else {
+            if attempt < 10 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    self?.present(alert, attempt: attempt + 1, fallback: fallback)
+                }
+            } else {
+                fallback()
+            }
+            return
+        }
+        if presenter is UIAlertController && attempt < 10 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.present(alert, attempt: attempt + 1, fallback: fallback)
+            }
+            return
+        }
+        presenter.present(alert, animated: true)
+    }
+
     func webView(_ webView: WKWebView,
                  runJavaScriptAlertPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo,
                  completionHandler: @escaping () -> Void) {
-        guard let presenter = topViewController() else {
-            completionHandler()
-            return
-        }
         let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "好", style: .default) { _ in completionHandler() })
-        presenter.present(alert, animated: true)
+        present(alert) { completionHandler() }
     }
 
     func webView(_ webView: WKWebView,
                  runJavaScriptConfirmPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo,
                  completionHandler: @escaping (Bool) -> Void) {
-        guard let presenter = topViewController() else {
-            completionHandler(false)
-            return
-        }
         let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(false) })
         alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in completionHandler(true) })
-        presenter.present(alert, animated: true)
+        present(alert) { completionHandler(false) }
     }
 
     func webView(_ webView: WKWebView,
@@ -245,17 +308,13 @@ final class WebTabModel: NSObject, ObservableObject, WKNavigationDelegate, WKUID
                  defaultText: String?,
                  initiatedByFrame frame: WKFrameInfo,
                  completionHandler: @escaping (String?) -> Void) {
-        guard let presenter = topViewController() else {
-            completionHandler(nil)
-            return
-        }
         let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
         alert.addTextField { $0.text = defaultText }
         alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(nil) })
         alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in
             completionHandler(alert.textFields?.first?.text)
         })
-        presenter.present(alert, animated: true)
+        present(alert) { completionHandler(nil) }
     }
 }
 
@@ -269,5 +328,18 @@ struct WebViewContainer: UIViewRepresentable {
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
         // 不重载、不改状态，避免切栏打断播放。
+    }
+}
+
+/// JS 桥的弱引用代理：WKUserContentController 强持有 handler，
+/// 直接传模型会与模型持有的 webView 形成循环引用，故隔一层弱引用。
+final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
+    weak var delegate: WebTabModel?
+
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        guard message.name == "jutingAudio",
+              let state = message.body as? String else { return }
+        delegate?.handleAudioState(state)
     }
 }
