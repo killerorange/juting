@@ -16,9 +16,8 @@
 GitHub Actions（`macos-26-intel`）云端构建未签名 IPA：
 手动触发 `workflow_dispatch`，或推 `v*` 标签自动发 Release。
 
-产物：`Juting-unsigned.ipa`，用 SideStore / LiveContainer 自签安装。
-免费自签名额已满时默认放 LiveContainer 内运行。
+产物：`Juting-unsigned.ipa`，用 SideStore 独立签名安装（自签名额有空位）。
 
 - Bundle ID：`com.killerorange.juting`
 - 部署目标：iOS 17.0
-- 版本：1.0.0 (1)
+- 版本：1.0.0 (2)
