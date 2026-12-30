@@ -1,15 +1,17 @@
 import Foundation
 
-/// 注入网站的清理脚本（documentStart 注入，MutationObserver 持续生效，抗 SPA 换页）。
+/// 注入网站的清理脚本（documentStart 注入，MutationObserver 增量扫描，抗 SPA 换页）。
 ///
 /// 只做界面清理，不抓取音频、不绕过任何付费/VIP：
 /// - 隐藏网站自带五栏底栏（原生底栏只有听书/我）
 /// - 隐藏「下载APP」、影视/短剧/聊天入口（含我页的看影视记录/看短剧记录/聊天中心）
 /// - 抑制「公告/收藏本站/截图保存」弹窗
-/// - 给网页播放器补 MediaSession 信息，锁屏控制中心尽量有标题和播放/暂停
+/// - 网页播放/暂停时通知原生激活/释放音频会话（锁屏不断播）
+/// - 网站没设 MediaSession 时补标题，设了就不动它的控制逻辑
 ///
 /// 匹配原则：按链接 href 和精确文字匹配，不写死易变的 class 名；
-/// 文字入口只认完整相等的小元素，避免误删听书记录/收藏/订阅。
+/// 「影视/短剧/聊天」这类通用词只认链接/按钮入口，不泛扫正文，防误删书名分类；
+/// 扫描以新增节点为范围增量进行，长章节列表不做全 DOM 反复遍历。
 enum InjectionScript {
     static let source = #"""
     (function () {
@@ -17,10 +19,10 @@ enum InjectionScript {
       window.__jutingInstalled = true;
 
       var BLOCKED = ['/movie', '/short-drama', '/chat'];
-      // 精确文字命中才隐藏的入口（完整相等，不用包含匹配，防误删）。
-      var HIDE_TEXTS = ['下载APP', '下载 App', '下载app',
-                        '看影视记录', '看短剧记录', '聊天中心',
-                        '影视', '短剧', '聊天'];
+      // 通用词只在可点击入口（链接/按钮）里精确命中才隐藏。
+      var HIDE_CLICK_TEXTS = ['下载APP', '下载 App', '下载app', '影视', '短剧', '聊天'];
+      // 指向性明确的入口名可以在列表项/小块里命中。
+      var HIDE_ENTRY_TEXTS = ['看影视记录', '看短剧记录', '聊天中心'];
       var TAB_WORDS = ['听书', '影视', '短剧', '聊天', '我的'];
 
       function hide(el) {
@@ -31,6 +33,16 @@ enum InjectionScript {
 
       function textOf(el) {
         return (el && el.textContent ? el.textContent : '').replace(/\s+/g, ' ').trim();
+      }
+
+      // 在 root 范围内收集匹配 selector 的元素（含 root 本身）。
+      function collect(root, selector) {
+        var out = [];
+        if (!root || root.nodeType !== 1) return out;
+        if (root.matches && root.matches(selector)) out.push(root);
+        var found = root.querySelectorAll ? root.querySelectorAll(selector) : [];
+        for (var i = 0; i < found.length; i++) out.push(found[i]);
+        return out;
       }
 
       function isBlockedHref(href) {
@@ -59,21 +71,28 @@ enum InjectionScript {
         return node;
       }
 
-      function hideBlockedLinks() {
-        var links = document.querySelectorAll('a[href]');
+      function hideBlockedLinks(root) {
+        var links = collect(root, 'a[href]');
         for (var i = 0; i < links.length; i++) {
           if (isBlockedHref(links[i].getAttribute('href'))) hide(entryContainer(links[i]));
         }
       }
 
-      function hideTextEntries() {
-        var nodes = document.querySelectorAll('a, button, li, div, span, p');
+      function hideTextEntries(root) {
+        var nodes = collect(root, 'a, button, li, div, span, p');
         for (var i = 0; i < nodes.length; i++) {
           var el = nodes[i];
           if (el.getAttribute('data-juting-hide')) continue;
           if (el.children.length > 3) continue;
+          // 子树太大的先跳过，避免对整页容器算 textContent。
+          if (el.getElementsByTagName('*').length > 6) continue;
           var t = textOf(el);
-          if (HIDE_TEXTS.indexOf(t) === -1) continue;
+          var clickable = el.tagName === 'A' || el.tagName === 'BUTTON';
+          var hit = HIDE_ENTRY_TEXTS.indexOf(t) !== -1 ||
+                    (clickable && HIDE_CLICK_TEXTS.indexOf(t) !== -1) ||
+                    ((el.tagName === 'LI' || el.tagName === 'DIV') &&
+                     (t === '下载APP' || t === '下载 App' || t === '下载app'));
+          if (!hit) continue;
           var r = el.getBoundingClientRect();
           // 入口都是小块；大块同名文字多半是正文，不动。
           if (r.height > 90 || r.width > window.innerWidth * 0.92) continue;
@@ -82,12 +101,20 @@ enum InjectionScript {
       }
 
       // 网站五栏底栏：固定在底部、横贯全宽、同时含多个栏目标签的容器。
-      function hideSiteTabBar() {
-        var candidates = document.querySelectorAll('nav, footer, div');
+      // 先用几何条件筛，再算文字；含 audio 的是播放器栏，绝不隐藏。
+      function hideSiteTabBar(root) {
+        var candidates = collect(root, 'nav, footer, div');
         for (var i = 0; i < candidates.length; i++) {
           var el = candidates[i];
           if (el.getAttribute('data-juting-hide')) continue;
           if (el.children.length === 0 || el.children.length > 10) continue;
+          var r = el.getBoundingClientRect();
+          if (r.width < window.innerWidth * 0.8) continue;
+          if (r.height === 0 || r.height > 130) continue;
+          if (window.innerHeight - r.bottom > 4) continue;
+          var style = window.getComputedStyle(el);
+          if (style.position !== 'fixed' && style.position !== 'sticky') continue;
+          if (el.querySelector && el.querySelector('audio')) continue;
           var t = textOf(el);
           if (t.length > 40) continue;
           var hits = 0;
@@ -95,23 +122,18 @@ enum InjectionScript {
             if (t.indexOf(TAB_WORDS[j]) !== -1) hits++;
           }
           if (hits < 3) continue;
-          var style = window.getComputedStyle(el);
-          if (style.position !== 'fixed' && style.position !== 'sticky') continue;
-          var r = el.getBoundingClientRect();
-          if (r.width < window.innerWidth * 0.8) continue;
-          if (r.height === 0 || r.height > 130) continue;
-          if (window.innerHeight - r.bottom > 4) continue;
           hide(el);
         }
       }
 
       // 公告弹窗：固定定位的大层 + 特征文字（公告 + 收藏本站/截图保存/永久官网）。
-      function hideAnnouncement() {
-        var nodes = document.querySelectorAll('div, section, aside');
+      function hideAnnouncement(root) {
+        var nodes = collect(root, 'div, section, aside');
         for (var i = 0; i < nodes.length; i++) {
           var el = nodes[i];
           if (el.getAttribute('data-juting-hide')) continue;
           if (el.children.length > 20) continue;
+          if (el.getElementsByTagName('*').length > 40) continue;
           var t = textOf(el);
           if (t.length > 600) continue;
           if (t.indexOf('公告') === -1) continue;
@@ -131,6 +153,7 @@ enum InjectionScript {
         }
       }
 
+      var mediaSessionOwned = false;
       function setupMediaSession() {
         try {
           var audios = document.querySelectorAll('audio');
@@ -141,10 +164,22 @@ enum InjectionScript {
           if (!('mediaSession' in navigator)) return;
           var meta = navigator.mediaSession.metadata;
           if (!meta) {
+            // 网站没设才补，并且只补一次、只设自己的播放/暂停；
+            // 网站设了就不碰它的切集等控制逻辑。
             navigator.mediaSession.metadata = new MediaMetadata({
               title: document.title || '橘听',
               artist: '橘听'
             });
+            if (!mediaSessionOwned) {
+              mediaSessionOwned = true;
+              var firstAudio = function () { return document.querySelector('audio'); };
+              navigator.mediaSession.setActionHandler('play', function () {
+                var a = firstAudio(); if (a) a.play();
+              });
+              navigator.mediaSession.setActionHandler('pause', function () {
+                var a = firstAudio(); if (a) a.pause();
+              });
+            }
           } else if (meta.artist === '橘听' && document.title && meta.title !== document.title) {
             // 只更新我们自己设的标题，不覆盖网站设的章节信息。
             navigator.mediaSession.metadata = new MediaMetadata({
@@ -152,35 +187,81 @@ enum InjectionScript {
               artist: '橘听'
             });
           }
-          var firstAudio = function () { return document.querySelector('audio'); };
-          navigator.mediaSession.setActionHandler('play', function () {
-            var a = firstAudio(); if (a) a.play();
-          });
-          navigator.mediaSession.setActionHandler('pause', function () {
-            var a = firstAudio(); if (a) a.pause();
-          });
         } catch (e) {}
       }
 
-      var timer = null;
+      // 播放状态桥：通知原生激活/释放音频会话。暂停延迟 1 秒再报，
+      // 切章时短暂的 pause/play 不会反复抢放会话。
+      var pauseTimer = null;
+      function postAudioState(state) {
+        try {
+          if (window.webkit && window.webkit.messageHandlers &&
+              window.webkit.messageHandlers.jutingAudio) {
+            window.webkit.messageHandlers.jutingAudio.postMessage(state);
+          }
+        } catch (e) {}
+      }
+      document.addEventListener('play', function (e) {
+        if (!e.target || e.target.tagName !== 'AUDIO') return;
+        if (pauseTimer) { clearTimeout(pauseTimer); pauseTimer = null; }
+        postAudioState('playing');
+        setupMediaSession();
+      }, true);
+      document.addEventListener('pause', function (e) {
+        if (!e.target || e.target.tagName !== 'AUDIO') return;
+        if (pauseTimer) clearTimeout(pauseTimer);
+        pauseTimer = setTimeout(function () {
+          pauseTimer = null;
+          postAudioState('paused');
+        }, 1000);
+      }, true);
+
+      function cleanRoot(root) {
+        hideSiteTabBar(root);
+        hideBlockedLinks(root);
+        hideTextEntries(root);
+        hideAnnouncement(root);
+      }
       function clean() {
         try {
-          hideSiteTabBar();
-          hideBlockedLinks();
-          hideTextEntries();
-          hideAnnouncement();
+          if (document.body) cleanRoot(document.body);
           setupMediaSession();
         } catch (e) {}
       }
-      function schedule() {
-        if (timer) return;
-        timer = setTimeout(function () { timer = null; clean(); }, 250);
-      }
       window.__jutingClean = clean;
+
+      // 增量扫描：只处理新增节点所在子树，500ms 节流合并。
+      var pendingRoots = [];
+      var timer = null;
+      function scheduleRoots(roots) {
+        for (var i = 0; i < roots.length; i++) pendingRoots.push(roots[i]);
+        if (timer) return;
+        timer = setTimeout(function () {
+          timer = null;
+          var roots = pendingRoots;
+          pendingRoots = [];
+          try {
+            // 新增节点太多说明整页重渲染，直接全量扫一次更划算。
+            if (roots.length > 60) { clean(); return; }
+            for (var i = 0; i < roots.length; i++) {
+              if (roots[i].isConnected) cleanRoot(roots[i]);
+            }
+          } catch (e) {}
+        }, 500);
+      }
 
       function startObserver() {
         if (!document.documentElement) { setTimeout(startObserver, 50); return; }
-        var observer = new MutationObserver(schedule);
+        var observer = new MutationObserver(function (mutations) {
+          var roots = [];
+          for (var i = 0; i < mutations.length; i++) {
+            var added = mutations[i].addedNodes;
+            for (var j = 0; j < added.length; j++) {
+              if (added[j].nodeType === 1) roots.push(added[j]);
+            }
+          }
+          if (roots.length) scheduleRoots(roots);
+        });
         observer.observe(document.documentElement, { childList: true, subtree: true });
         clean();
       }
@@ -188,7 +269,7 @@ enum InjectionScript {
       document.addEventListener('DOMContentLoaded', clean);
       window.addEventListener('load', clean);
 
-      // SPA 路由变化后补扫。
+      // SPA 路由变化后全量补扫一次（换页频率低，成本可接受）。
       ['pushState', 'replaceState'].forEach(function (name) {
         var original = history[name];
         history[name] = function () {
