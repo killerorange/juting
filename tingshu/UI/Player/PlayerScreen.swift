@@ -1,132 +1,35 @@
+import MediaPlayer
 import SwiftUI
 import UIKit
 
+/// 播放页（v1.3.0，参照 Coda NowPlayingView 竖屏骨架改造，AGPL-3.0）：
+/// 封面高斯模糊全屏背景 + 深色遮罩；封面页（大封面居中、书名章节在封面
+/// 下方、星星/…在右）与文稿页（左上小封面+书名+第X章章节名+星星+…、
+/// 中间文稿三行）两状态，同一棵视图树内 matchedGeometryEffect 让封面
+/// 在大/小之间旅行（Coda portraitSharedArtwork 同思路），暂停时大封面
+/// 微缩（Coda pausedInset）。点小封面收起播放页缩回迷你条、回原页续播。
+/// 进度条中间倍速胶囊；控制行月亮睡眠定时/上一章/播放/下一章/连播模式；
+/// 音量条（MPVolumeView，参照 Coda IOSSystemVolumeSlider）+ iPhone 输出；
+/// 底行三图标本章小结/目录/文稿（文稿切换封面/文稿两状态，开启高亮）。
 struct PlayerScreen: View {
     @Environment(\.appContainer) private var container
     @Environment(\.dismiss) private var dismiss
+    @Namespace private var coverNamespace
 
-    /// build 23：弹窗呈现机制重构——四个 `.sheet(isPresented:)` 挂在同一视图链上是
-    /// SwiftUI 已知限制（只有最后挂载的可靠生效），真机表现为倍速/章节按钮点不出弹窗。
-    /// 官方推荐形态：单枚举驱动 `.sheet(item:)`，同一时刻最多呈现一个弹窗，行为确定。
     enum PlayerSheet: Identifiable, Equatable {
-        case chapters, settings
+        case chapters, settings, summary, detail
         var id: Self { self }
     }
 
-    @AppStorage("seek_step") private var step = 15
-    @State private var coverTint = Color.secondary
     @State private var activeSheet: PlayerSheet?
     @State private var isFavorite = false
-    /// 文稿卡显隐：有文稿/生成中打开播放页自动显示，与实时字幕二选一。
-    @State private var transcriptVisible = false
-    /// v2.4.6：播放失败计数去抖（同一条错误只记一次）。
+    /// false=封面页，true=文稿页。
+    @State private var showTranscriptPage = false
     @State private var recordedError: String?
+    @State private var menuMessage: String?
 
     private var pm: PlaybackManager? { container?.playbackManager }
-
     private var bookKey: String { pm?.currentAlbum?.listeningKey ?? "" }
-    private var tools: some View {
-        HStack(spacing: 0) {
-            Button { activeSheet = .chapters } label: {
-                VStack(spacing: 3) {
-                    Image(systemName: "list.bullet").font(.title2)
-                    Text("章节").font(.footnote)
-                }.frame(maxWidth: .infinity, minHeight: 48).contentShape(Rectangle())
-            }
-            .accessibilityIdentifier("player_chapters")
-            // 橘听：单源；定时/倍速改原生弹出菜单（液态玻璃），不弹 sheet。
-            timerMenu
-            subtitleButton
-            transcriptButton
-            speedMenu
-            Button { activeSheet = .settings } label: {
-                VStack(spacing: 3) {
-                    Image(systemName: "slider.horizontal.3").font(.title2)
-                    Text("设置").font(.footnote)
-                }.frame(maxWidth: .infinity, minHeight: 48).contentShape(Rectangle())
-            }
-            .accessibilityLabel("播放器设置")
-            .accessibilityIdentifier("player_settings")
-        }
-        .lineLimit(1)
-        .minimumScaleFactor(0.7)
-        .buttonStyle(.pressable)
-        .foregroundStyle(.primary)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .frame(maxWidth: 460)
-        .glassCapsule()
-        .padding(.horizontal, 16)
-    }
-
-    /// 字幕开关：开启后实时语音识别当前播放音频，封面下方滚动显示。
-    private var subtitleButton: some View {
-        let enabled = pm?.subtitles.isEnabled ?? false
-        return Button {
-            if !enabled { transcriptVisible = false }
-            pm?.subtitles.setEnabled(!enabled)
-        } label: {
-            VStack(spacing: 3) {
-                Image(systemName: enabled ? "captions.bubble.fill" : "captions.bubble")
-                    .font(.title2)
-                    .foregroundStyle(enabled ? Color.accentColor : Color.primary)
-                Text("字幕").font(.footnote)
-            }.frame(maxWidth: .infinity, minHeight: 48).contentShape(Rectangle())
-        }
-        .disabled(pm == nil)
-        .accessibilityLabel(enabled ? "关闭字幕" : "开启字幕")
-        .accessibilityIdentifier("player_subtitles")
-    }
-
-    /// 字幕区：最近几句（引擎只保留 12 行、id 稳定）+ 正在识别的尾巴。
-    /// 只在新行提交时无动画滚到底：partial 高频更新不触发滚动/重绘整表
-    /// （原 40 行 offset 身份 + 0.2 秒滚动动画是卡顿来源之一）。
-    @ViewBuilder
-    private var subtitleCard: some View {
-        if let pm, pm.subtitles.isEnabled {
-            let engine = pm.subtitles
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(engine.lines) { line in
-                            Text(line.text)
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        if !engine.partial.isEmpty {
-                            Text(engine.partial)
-                                .font(.body.bold())
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        } else if engine.lines.isEmpty {
-                            Text(engine.statusText ?? "正在识别…")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        if let status = engine.statusText, !engine.lines.isEmpty {
-                            Text(status)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        Color.clear.frame(height: 1).id("subtitle_bottom")
-                    }
-                    .padding(12)
-                }
-                .onChange(of: engine.lines.last?.id) { _, _ in
-                    proxy.scrollTo("subtitle_bottom", anchor: .bottom)
-                }
-            }
-            .frame(height: 92)
-            .frame(maxWidth: 460)
-            .glassCard(cornerRadius: 18)
-            .padding(.horizontal, 16)
-        }
-    }
-
-
-    // MARK: - 文稿模式
 
     private var currentChapter: Chapter? {
         guard let pm, pm.currentChapters.indices.contains(pm.currentChapterIdx)
@@ -140,160 +43,339 @@ struct PlayerScreen: View {
         return ChapterTranscriptManager.key(album: album, chapter: chapter)
     }
 
-    /// 文稿开关：整章 AI 文稿（句级高亮跟随、点句跳转）。
-    /// 打开时关实时字幕（二选一）；已下载章打开即补生成。
-    private var transcriptButton: some View {
-        let hasDocument = currentChapter.flatMap { chapter in
-            pm?.currentAlbum.map {
-                ChapterTranscriptManager.shared.document(
-                    album: $0, chapter: chapter) != nil
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                blurredBackground
+                VStack(spacing: 0) {
+                    if showTranscriptPage {
+                        transcriptHeader
+                        transcriptBody
+                            .frame(maxHeight: .infinity)
+                            .transition(.opacity)
+                    } else {
+                        coverPage(availableHeight: geo.size.height)
+                            .frame(maxHeight: .infinity)
+                            .transition(.opacity)
+                    }
+                    if let playbackError = pm?.playbackError {
+                        errorBanner(playbackError)
+                    } else if pm?.isChapterLoading == true {
+                        Text("加载中…")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.75))
+                            .padding(.bottom, 4)
+                    }
+                    if let pm {
+                        PlayerProgressSection(pm: pm, speedMenu: speedCapsule)
+                    }
+                    controlRow
+                    volumeRow
+                    bottomRow
+                }
+                .padding(.horizontal, 24)
+                .padding(.top, 10)
+                .padding(.bottom, 14)
+                .frame(width: geo.size.width, height: geo.size.height)
             }
-        } ?? false
-        let active = transcriptVisible || hasDocument
-        return Button {
-            transcriptVisible.toggle()
-            if transcriptVisible {
-                pm?.subtitles.setEnabled(false)
-                requestTranscriptIfDownloaded()
-            }
-        } label: {
-            VStack(spacing: 3) {
-                Image(systemName: active ? "doc.text.fill" : "doc.text")
-                    .font(.title2)
-                    .foregroundStyle(active ? Color.accentColor : Color.primary)
-                Text("文稿").font(.footnote)
-            }.frame(maxWidth: .infinity, minHeight: 48).contentShape(Rectangle())
         }
-        .disabled(pm == nil || currentChapter == nil)
-        .accessibilityLabel(transcriptVisible ? "关闭文稿" : "打开文稿")
-        .accessibilityIdentifier("player_transcript")
-    }
-
-    private func requestTranscriptIfDownloaded() {
-        guard let pm, let album = pm.currentAlbum,
-              let chapter = currentChapter else { return }
-        // 打开时补：已下载章自动生成（未授权不弹窗，卡内给生成钮）。
-        ChapterTranscriptManager.shared.request(
-            album: album, chapter: chapter, position: pm.currentChapterIdx,
-            userInitiated: false)
-    }
-
-    private func refreshTranscriptVisibility() {
-        guard let pm, let album = pm.currentAlbum,
-              let chapter = currentChapter else { return }
-        let manager = ChapterTranscriptManager.shared
-        if manager.document(album: album, chapter: chapter) != nil {
-            transcriptVisible = true
-            return
+        .foregroundStyle(.white)
+        .animation(.smooth(duration: 0.45), value: showTranscriptPage)
+        .animation(.smooth(duration: 0.48), value: pm?.isPlaying ?? false)
+        .onChange(of: pm?.playbackError) { _, err in
+            guard let err, err != recordedError else { return }
+            recordedError = err
+            let code = err.contains("付费") || err.contains("VIP") ? "PAID"
+                : err.contains("网络") || err.contains("连接") ? "NETWORK" : "PLAYBACK"
+            UsageTracker.shared.recordPlayFailure(code)
         }
-        switch manager.phase(album: album, chapter: chapter) {
-        case .generating:
-            transcriptVisible = true
-        case .idle, .needsPermission, .failed, .ready:
-            // 已下载但无文稿：打开播放页补生成并展示进度/权限提示。
-            if ChapterDownloadManager.localFileURL(
-                src: album.source, albumId: album.albumId,
-                chapterIdx: chapter.index) != nil {
-                transcriptVisible = true
-                requestTranscriptIfDownloaded()
-            }
+        .sheet(item: $activeSheet) { sheet in
+            sheetContent(sheet)
+        }
+        .alert("提示", isPresented: Binding(
+            get: { menuMessage != nil },
+            set: { if !$0 { menuMessage = nil } })) {
+            Button("好", role: .cancel) { menuMessage = nil }
+        } message: {
+            Text(menuMessage ?? "")
+        }
+        .task(id: favoriteKey) { await refreshFavorite() }
+        .onAppear {
+            Task { await refreshFavorite() }
+            autoGenerateTranscriptIfDownloaded()
+        }
+        .onChange(of: transcriptKey) { _, _ in
+            autoGenerateTranscriptIfDownloaded()
         }
     }
 
     @ViewBuilder
-    private var transcriptCard: some View {
-        if transcriptVisible, let pm, let album = pm.currentAlbum,
-           let chapter = currentChapter {
-            let manager = ChapterTranscriptManager.shared
-            let document = manager.document(album: album, chapter: chapter)
-            let phase = manager.phase(album: album, chapter: chapter)
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("本文稿由AI生成")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    if document != nil {
-                        Button("重新生成") {
-                            manager.regenerate(
-                                album: album, chapter: chapter,
-                                position: pm.currentChapterIdx)
+    private func sheetContent(_ sheet: PlayerSheet) -> some View {
+        if let pm {
+            switch sheet {
+            case .chapters:
+                ChapterListSheet(
+                    chapters: pm.currentChapters,
+                    currentIdx: pm.currentChapterIdx,
+                    completed: ListeningLibrary.shared.completed(bookKey)
+                ) { idx in pm.playChapter(at: idx) }
+            case .settings:
+                PlayerSettingsSheet(
+                    introSec: pm.introSkipSeconds, outroSec: pm.outroSkipSeconds,
+                    onIntroChange: { sec in pm.setIntroSkip(sec) },
+                    onOutroChange: { sec in pm.setOutroSkip(sec) }
+                ).id(pm.currentAlbum?.listeningKey)
+            case .summary:
+                ChapterSummarySheet(
+                    bookTitle: pm.currentAlbumTitle,
+                    chapterTitle: pm.currentChapterTitle,
+                    summaryKey: transcriptKey,
+                    sentences: currentChapter.flatMap { chapter in
+                        pm.currentAlbum.flatMap {
+                            ChapterTranscriptManager.shared.document(
+                                album: $0, chapter: chapter)?.sentences
                         }
-                        .font(.caption)
-                        .accessibilityIdentifier("transcript_regenerate")
+                    },
+                    positionMs: pm.currentPositionMs)
+            case .detail:
+                if let album = pm.currentAlbum {
+                    NavigationStack {
+                        AlbumScreen(album: album)
+                            .toolbar {
+                                ToolbarItem(placement: .topBarTrailing) {
+                                    Button("完成") { activeSheet = nil }
+                                }
+                            }
                     }
                 }
-                if let document {
-                    transcriptSentences(document: document, pm: pm)
-                } else {
-                    transcriptPlaceholder(
-                        phase: phase, album: album, chapter: chapter, pm: pm)
-                }
             }
-            .padding(12)
-            .frame(height: document == nil ? 128 : 232)
-            .frame(maxWidth: 460)
-            .glassCard(cornerRadius: 18)
-            .padding(.horizontal, 16)
-            .accessibilityIdentifier("transcript_card")
+        } else {
+            ContentUnavailableView("播放器未就绪",
+                                   systemImage: "exclamationmark.triangle",
+                                   description: Text("诊断信息：播放管理器为空，请截图反馈"))
         }
     }
 
-    private func transcriptSentences(
-        document: TranscriptDocument, pm: PlaybackManager) -> some View {
+    // MARK: - 背景（参照 Coda NowPlayingFluidBackground 的封面模糊思路，
+    // 本地用静态高斯模糊+深色遮罩保文字可读，不跑流体动画省电）
+
+    private var blurredBackground: some View {
+        ZStack {
+            Color.black
+            CoverImage(url: pm?.coverUrl, size: nil,
+                       source: pm?.currentAlbum?.source)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+                .blur(radius: 60)
+                .saturation(1.25)
+                .scaleEffect(1.4)
+            LinearGradient(
+                colors: [.black.opacity(0.38), .black.opacity(0.55)],
+                startPoint: .top, endPoint: .bottom)
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    // MARK: - 封面页
+
+    private func coverPage(availableHeight: CGFloat) -> some View {
+        let coverSize = min(320, max(180, availableHeight * 0.36))
+        return VStack(spacing: 0) {
+            HStack {
+                Button { dismiss() } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.title3.weight(.semibold))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("收起播放页")
+                .accessibilityIdentifier("player_collapse")
+                Spacer()
+            }
+            Spacer(minLength: 8)
+            CoverImage(url: pm?.coverUrl, size: coverSize,
+                       source: pm?.currentAlbum?.source)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .shadow(color: .black.opacity(0.45), radius: 24, y: 12)
+                .scaleEffect((pm?.isPlaying ?? false) ? 1 : 0.93)
+                .matchedGeometryEffect(id: "player_cover", in: coverNamespace)
+            Spacer(minLength: 16)
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(pm?.currentAlbumTitle ?? "")
+                        .font(.title3.weight(.semibold))
+                        .lineLimit(1)
+                    Text(chapterLine)
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.68))
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                starButton
+                moreMenu
+            }
+            Spacer(minLength: 8)
+        }
+    }
+
+    private var chapterLine: String {
+        guard let pm else { return "" }
+        let title = pm.currentChapterTitle
+        return title.isEmpty
+            ? "第 \(pm.currentChapterIdx + 1) 章"
+            : "第 \(pm.currentChapterIdx + 1) 章 · \(title)"
+    }
+
+    /// 星星（播放页内）：不在书架白色描边、在书架白色实心，不用蓝爱心。
+    private var starButton: some View {
+        Button { toggleFavorite() } label: {
+            Image(systemName: isFavorite ? "star.fill" : "star")
+                .font(.title3)
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(isFavorite ? "移出书架" : "加入书架")
+        .accessibilityIdentifier("player_star")
+    }
+
+    // MARK: - 文稿页
+
+    private var transcriptHeader: some View {
+        HStack(spacing: 12) {
+            // 点小封面收起播放页、缩回迷你条回原页继续播放。
+            Button { dismiss() } label: {
+                CoverImage(url: pm?.coverUrl, size: 56,
+                           source: pm?.currentAlbum?.source)
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
+                    .matchedGeometryEffect(id: "player_cover", in: coverNamespace)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("收起播放页")
+            .accessibilityIdentifier("player_collapse_cover")
+            VStack(alignment: .leading, spacing: 2) {
+                Text(pm?.currentAlbumTitle ?? "")
+                    .font(.headline)
+                    .lineLimit(1)
+                Text(chapterLine)
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.68))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            starButton
+            moreMenu
+        }
+        .padding(.top, 6)
+    }
+
+    @ViewBuilder
+    private var transcriptBody: some View {
+        if let pm, let album = pm.currentAlbum, let chapter = currentChapter {
+            let manager = ChapterTranscriptManager.shared
+            if let document = manager.document(album: album, chapter: chapter) {
+                threeLineSentences(document: document, pm: pm)
+            } else if pm.subtitles.isEnabled {
+                liveSubtitleLines(pm: pm)
+            } else {
+                transcriptPlaceholder(
+                    phase: manager.phase(album: album, chapter: chapter),
+                    album: album, chapter: chapter, pm: pm)
+            }
+        } else {
+            Spacer()
+        }
+    }
+
+    /// 文稿三行：上一句淡、当前句大而亮（最多两行）、下一句淡；点句跳转。
+    private func threeLineSentences(document: TranscriptDocument,
+                                    pm: PlaybackManager) -> some View {
         let currentIndex = TranscriptLogic.sentenceIndex(
-            atMs: pm.currentPositionMs, sentences: document.sentences)
-        return ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 4) {
-                    ForEach(Array(document.sentences.enumerated()),
-                            id: \.element.id) { index, sentence in
-                        Button {
-                            pm.seek(to: sentence.startMs)
-                        } label: {
-                            Text(sentence.text)
-                                .font(index == currentIndex
-                                      ? .body.bold() : .body)
-                                .foregroundStyle(index == currentIndex
-                                                 ? Color.primary
-                                                 : Color.secondary)
-                                .frame(maxWidth: .infinity,
-                                       alignment: .leading)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(
-                                    index == currentIndex
-                                        ? Color.accentColor.opacity(0.16)
-                                        : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 8))
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .id(sentence.id)
-                        .accessibilityIdentifier(
-                            "transcript_sentence_\(sentence.id)")
+            atMs: pm.currentPositionMs, sentences: document.sentences) ?? 0
+        return VStack(spacing: 18) {
+            Spacer()
+            sentenceLine(document: document, index: currentIndex - 1,
+                         pm: pm, current: false)
+            sentenceLine(document: document, index: currentIndex,
+                         pm: pm, current: true)
+            sentenceLine(document: document, index: currentIndex + 1,
+                         pm: pm, current: false)
+            Spacer()
+            HStack {
+                Text("本文稿由AI生成")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.55))
+                Spacer()
+                Button("重新生成") {
+                    if let album = pm.currentAlbum, let chapter = currentChapter {
+                        ChapterTranscriptManager.shared.regenerate(
+                            album: album, chapter: chapter,
+                            position: pm.currentChapterIdx)
                     }
                 }
-            }
-            .frame(height: 184)
-            .onChange(of: currentIndex) { _, newIndex in
-                // 句子少时内容不满一屏，scrollTo 居中会把列表推偏留白。
-                if document.sentences.count > 8, let newIndex,
-                   document.sentences.indices.contains(newIndex) {
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        proxy.scrollTo(document.sentences[newIndex].id,
-                                       anchor: .center)
-                    }
-                }
-            }
-            .onAppear {
-                if document.sentences.count > 8, let currentIndex,
-                   document.sentences.indices.contains(currentIndex) {
-                    proxy.scrollTo(document.sentences[currentIndex].id,
-                                   anchor: .center)
-                }
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.8))
+                .accessibilityIdentifier("transcript_regenerate")
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityIdentifier("transcript_card")
+    }
+
+    @ViewBuilder
+    private func sentenceLine(document: TranscriptDocument, index: Int,
+                              pm: PlaybackManager, current: Bool) -> some View {
+        if document.sentences.indices.contains(index) {
+            let sentence = document.sentences[index]
+            Button { pm.seek(to: sentence.startMs) } label: {
+                Text(sentence.text)
+                    .font(current ? .title2.weight(.bold) : .body)
+                    .foregroundStyle(current ? .white : .white.opacity(0.5))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("transcript_sentence_\(sentence.id)")
+        } else {
+            // 首尾句占位保三行高度稳定，切换时不跳。
+            Text(" ")
+                .font(current ? .title2.weight(.bold) : .body)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityHidden(true)
+        }
+    }
+
+    /// 无文稿但实时字幕开着：同样三行呈现最近识别结果。
+    private func liveSubtitleLines(pm: PlaybackManager) -> some View {
+        let engine = pm.subtitles
+        let previous = engine.lines.dropLast().last?.text ?? ""
+        let current = engine.partial.isEmpty
+            ? (engine.lines.last?.text ?? engine.statusText ?? "正在识别…")
+            : engine.partial
+        return VStack(spacing: 18) {
+            Spacer()
+            Text(previous.isEmpty ? " " : previous)
+                .font(.body)
+                .foregroundStyle(.white.opacity(0.5))
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text(current)
+                .font(.title2.weight(.bold))
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text(" ")
+                .font(.body)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityHidden(true)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
@@ -301,114 +383,255 @@ struct PlayerScreen: View {
         phase: ChapterTranscriptManager.Phase,
         album: Album, chapter: Chapter, pm: PlaybackManager) -> some View {
         let manager = ChapterTranscriptManager.shared
-        switch phase {
-        case .generating(let progress, let message):
-            VStack(alignment: .leading, spacing: 8) {
+        VStack(spacing: 14) {
+            Spacer()
+            switch phase {
+            case .generating(let progress, let message):
                 if let progress {
-                    ProgressView(value: progress)
+                    ProgressView(value: progress).tint(.white)
                 } else {
-                    ProgressView()
+                    ProgressView().tint(.white)
                 }
                 Text(message)
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.white.opacity(0.75))
+                    .multilineTextAlignment(.center)
                 Button("取消生成") {
                     manager.cancel(album: album, chapter: chapter)
                 }
                 .font(.subheadline.bold())
                 .accessibilityIdentifier("transcript_cancel")
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        case .failed(let message):
-            transcriptGeneratePrompt(message: message, album: album,
-                                     chapter: chapter, pm: pm)
-        case .needsPermission:
-            transcriptGeneratePrompt(
-                message: "生成文稿需要语音识别权限，点生成后允许即可",
-                album: album, chapter: chapter, pm: pm)
-        case .idle, .ready:
-            VStack(alignment: .leading, spacing: 8) {
+            case .failed(let message):
+                Text(message)
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.75))
+                    .multilineTextAlignment(.center)
+                generateButton(album: album, chapter: chapter, pm: pm)
+            case .needsPermission:
+                Text("生成文稿需要语音识别权限，点生成后允许即可")
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.75))
+                    .multilineTextAlignment(.center)
+                generateButton(album: album, chapter: chapter, pm: pm)
+            case .idle, .ready:
                 Text("整章转成文稿，当前句高亮跟随，点哪句跳到哪听。在线章会先下载本章音频（播放中排队，不抢流量）。")
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                Button("生成文稿") {
-                    manager.request(
-                        album: album, chapter: chapter,
-                        position: pm.currentChapterIdx, userInitiated: true)
+                    .foregroundStyle(.white.opacity(0.75))
+                    .multilineTextAlignment(.center)
+                generateButton(album: album, chapter: chapter, pm: pm)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 8)
+        .accessibilityIdentifier("transcript_card")
+    }
+
+    private func generateButton(album: Album, chapter: Chapter,
+                                pm: PlaybackManager) -> some View {
+        Button("生成文稿") {
+            ChapterTranscriptManager.shared.request(
+                album: album, chapter: chapter,
+                position: pm.currentChapterIdx, userInitiated: true)
+        }
+        .font(.subheadline.bold())
+        .buttonStyle(.borderedProminent)
+        .accessibilityIdentifier("transcript_generate")
+    }
+
+    private func autoGenerateTranscriptIfDownloaded() {
+        guard let pm, let album = pm.currentAlbum,
+              let chapter = currentChapter else { return }
+        if ChapterDownloadManager.localFileURL(
+            src: album.source, albumId: album.albumId,
+            chapterIdx: chapter.index) != nil {
+            ChapterTranscriptManager.shared.request(
+                album: album, chapter: chapter,
+                position: pm.currentChapterIdx, userInitiated: false)
+        }
+    }
+
+    // MARK: - …菜单
+
+    private var moreMenu: some View {
+        Menu {
+            Button {
+                activeSheet = .detail
+            } label: {
+                Label("书籍详情", systemImage: "book")
+            }
+            Button {
+                downloadCurrentChapter()
+            } label: {
+                Label("下载本章", systemImage: "arrow.down.circle")
+            }
+            Button {
+                downloadNextChapters()
+            } label: {
+                Label("下载后续 10 章", systemImage: "arrow.down.circle.dotted")
+            }
+            Button {
+                menuMessage = "追更提醒已开启：书架会在有新章时显示「更新 N 章」标签。"
+            } label: {
+                Label("追更提醒", systemImage: "bell")
+            }
+            Button {
+                activeSheet = .settings
+            } label: {
+                Label("片头片尾跳过", systemImage: "forward.end.alt")
+            }
+            Button {
+                toggleSubtitles()
+            } label: {
+                Label((pm?.subtitles.isEnabled ?? false) ? "关闭实时字幕" : "开启实时字幕",
+                      systemImage: "captions.bubble")
+            }
+            ShareLink(item: shareText) {
+                Label("分享", systemImage: "square.and.arrow.up")
+            }
+            if isFavorite {
+                Button(role: .destructive) {
+                    toggleFavorite()
+                } label: {
+                    Label("移出书架", systemImage: "star.slash")
                 }
-                .font(.subheadline.bold())
-                .accessibilityIdentifier("transcript_generate")
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
+        .accessibilityLabel("更多")
+        .accessibilityIdentifier("player_more")
     }
 
-    private func transcriptGeneratePrompt(
-        message: String, album: Album, chapter: Chapter,
-        pm: PlaybackManager) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(message)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-            Button("生成文稿") {
-                ChapterTranscriptManager.shared.request(
-                    album: album, chapter: chapter,
-                    position: pm.currentChapterIdx, userInitiated: true)
-            }
-            .font(.subheadline.bold())
-            .accessibilityIdentifier("transcript_generate")
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
+    private var shareText: String {
+        let title = pm?.currentAlbumTitle ?? ""
+        return title.isEmpty ? "推荐使用橘听" : "我在橘听听《\(title)》，推荐给你"
     }
 
-    // MARK: - 定时 / 倍速弹出菜单
+    private func downloadCurrentChapter() {
+        guard let pm, let album = pm.currentAlbum,
+              let chapter = currentChapter else { return }
+        ChapterDownloadManager.shared.enqueue(
+            album: album, chapter: chapter, position: pm.currentChapterIdx)
+        menuMessage = "本章已加入下载队列。"
+    }
 
-    private static let speedPresets: [Float] = PlaybackManager.speedPresets
-    private static let timerMinutePresets = [5, 10, 15, 30, 45, 60, 90]
+    private func downloadNextChapters() {
+        guard let pm, let album = pm.currentAlbum else { return }
+        let start = pm.currentChapterIdx
+        let items = pm.currentChapters.enumerated()
+            .filter { $0.offset >= start && $0.offset < start + 10 }
+            .map { (chapter: $0.element, position: $0.offset) }
+        ChapterDownloadManager.shared.enqueueBatch(album: album, chapters: items)
+        menuMessage = "后续 \(items.count) 章已加入下载队列。"
+    }
 
-    private var speedMenu: some View {
+    private func toggleSubtitles() {
+        guard let pm else { return }
+        let enable = !pm.subtitles.isEnabled
+        pm.subtitles.setEnabled(enable)
+        if enable { showTranscriptPage = true }
+    }
+
+    // MARK: - 进度 / 控制 / 音量 / 底行
+
+    /// 进度条中间倍速胶囊（对应 Coda 音质胶囊位），点开倍速菜单 0.75–2。
+    private var speedCapsule: some View {
         Menu {
             if let pm {
-                Picker("播放速度", selection: Binding(get: { pm.speed }, set: { pm.speed = $0 })) {
-                    ForEach(Self.speedPresets, id: \.self) { rate in
+                Picker("播放速度", selection: Binding(
+                    get: { pm.speed }, set: { pm.speed = $0 })) {
+                    ForEach(PlaybackManager.speedPresets, id: \.self) { rate in
                         Text(ListeningLibrary.rate(rate)).tag(rate)
                     }
                 }
             }
         } label: {
-            VStack(spacing: 3) {
-                Text(ListeningLibrary.rate(pm?.speed ?? 1.0)).font(.headline).monospacedDigit()
-                Text("倍速").font(.footnote)
-            }.frame(maxWidth: .infinity, minHeight: 48).contentShape(Rectangle())
+            Text(ListeningLibrary.rate(pm?.speed ?? 1.0))
+                .font(.caption.weight(.semibold))
+                .monospacedDigit()
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(.white.opacity(0.22), in: Capsule())
+                .contentShape(Capsule())
         }
         .disabled(pm == nil)
         .accessibilityLabel("倍速 \(ListeningLibrary.rate(pm?.speed ?? 1.0))")
         .accessibilityIdentifier("player_speed")
     }
 
+    private var controlRow: some View {
+        HStack(spacing: 0) {
+            timerMenu
+                .frame(maxWidth: .infinity)
+            Button { pm?.previousChapter() } label: {
+                Image(systemName: "backward.fill")
+                    .font(.title2)
+                    .frame(width: 52, height: 52)
+                    .contentShape(Rectangle())
+            }
+            .frame(maxWidth: .infinity)
+            .accessibilityLabel("上一章")
+            .accessibilityIdentifier("player_previous_chapter")
+            Button { pm?.togglePlayPause() } label: {
+                Image(systemName: (pm?.isPlaying ?? false) ? "pause.fill" : "play.fill")
+                    .font(.system(size: 46))
+                    .frame(width: 72, height: 64)
+                    .contentShape(Rectangle())
+            }
+            .frame(maxWidth: .infinity)
+            .accessibilityLabel((pm?.isPlaying ?? false) ? "暂停" : "播放")
+            .accessibilityIdentifier("player_play_pause")
+            .onLongPressGesture(
+                minimumDuration: 0.3,
+                perform: { pm?.temporaryRate(true) },
+                onPressingChanged: { if !$0 { pm?.temporaryRate(false) } })
+            Button { pm?.nextChapter() } label: {
+                Image(systemName: "forward.fill")
+                    .font(.title2)
+                    .frame(width: 52, height: 52)
+                    .contentShape(Rectangle())
+            }
+            .frame(maxWidth: .infinity)
+            .accessibilityLabel("下一章")
+            .accessibilityIdentifier("player_next_chapter")
+            playModeMenu
+                .frame(maxWidth: .infinity)
+        }
+        .foregroundStyle(.white)
+        .padding(.top, 6)
+    }
+
+    /// 月亮睡眠定时菜单（原定时菜单逻辑保留）。
     private var timerMenu: some View {
         Menu {
             if let pm {
                 if pm.sleepConfig.mode != .off {
-                    Section {
-                        Text(timerStatusText(pm))
-                    }
+                    Section { Text(timerStatusText(pm)) }
                 }
                 menuCheckButton("关闭", selected: pm.sleepConfig.mode == .off) {
                     applyTimer(pm, mode: .off)
                 }
                 Menu("按章节") {
                     ForEach(1...3, id: \.self) { count in
-                        menuCheckButton("听完 \(count) 章后停止",
-                                        selected: pm.sleepConfig.mode == .endOfChapter && pm.sleepConfig.chapters == count) {
+                        menuCheckButton(
+                            "听完 \(count) 章后停止",
+                            selected: pm.sleepConfig.mode == .endOfChapter
+                                && pm.sleepConfig.chapters == count) {
                             applyTimer(pm, mode: .endOfChapter, chapters: count)
                         }
                     }
                 }
                 Menu("倒计时") {
-                    ForEach(Self.timerMinutePresets, id: \.self) { minutes in
-                        menuCheckButton("\(minutes) 分钟",
-                                        selected: pm.sleepConfig.mode == .countdown && pm.sleepConfig.minutes == minutes) {
+                    ForEach([5, 10, 15, 30, 45, 60, 90], id: \.self) { minutes in
+                        menuCheckButton(
+                            "\(minutes) 分钟",
+                            selected: pm.sleepConfig.mode == .countdown
+                                && pm.sleepConfig.minutes == minutes) {
                             applyTimer(pm, mode: .countdown, minutes: minutes)
                         }
                     }
@@ -418,9 +641,12 @@ struct PlayerScreen: View {
                         Menu(String(format: "%02d 时", hour)) {
                             ForEach([0, 15, 30, 45], id: \.self) { minute in
                                 let minuteOfDay = hour * 60 + minute
-                                menuCheckButton(String(format: "%02d:%02d", hour, minute),
-                                                selected: pm.sleepConfig.mode == .scheduledTime && pm.sleepConfig.minuteOfDay == minuteOfDay) {
-                                    applyTimer(pm, mode: .scheduledTime, minuteOfDay: minuteOfDay)
+                                menuCheckButton(
+                                    String(format: "%02d:%02d", hour, minute),
+                                    selected: pm.sleepConfig.mode == .scheduledTime
+                                        && pm.sleepConfig.minuteOfDay == minuteOfDay) {
+                                    applyTimer(pm, mode: .scheduledTime,
+                                               minuteOfDay: minuteOfDay)
                                 }
                             }
                         }
@@ -428,15 +654,134 @@ struct PlayerScreen: View {
                 }
             }
         } label: {
-            VStack(spacing: 3) {
-                Image(systemName: "clock").font(.title2)
-                if let pm { SleepReadout(pm: pm).font(.footnote) }
-            }.frame(maxWidth: .infinity, minHeight: 48).contentShape(Rectangle())
+            VStack(spacing: 1) {
+                Image(systemName: (pm?.sleepConfig.mode ?? .off) == .off
+                      ? "moon" : "moon.fill")
+                    .font(.title3)
+                if let pm, pm.sleepConfig.mode != .off {
+                    SleepReadout(pm: pm).font(.caption2)
+                }
+            }
+            .foregroundStyle(.white)
+            .frame(width: 52, height: 52)
+            .contentShape(Rectangle())
         }
         .disabled(pm == nil)
-        .accessibilityLabel("定时")
+        .accessibilityLabel("睡眠定时")
         .accessibilityIdentifier("player_sleep_timer")
     }
+
+    /// 连播模式：顺序连播 / 单章循环 / 播完本章停。
+    private var playModeMenu: some View {
+        Menu {
+            if let pm {
+                ForEach([PlayMode.sequence, .repeatOne, .stopAfterChapter],
+                        id: \.self) { mode in
+                    menuCheckButton(mode.displayName,
+                                    selected: pm.playMode == mode) {
+                        pm.setPlayMode(mode)
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: playModeSymbol)
+                .font(.title3)
+                .foregroundStyle(.white)
+                .frame(width: 52, height: 52)
+                .contentShape(Rectangle())
+        }
+        .disabled(pm == nil)
+        .accessibilityLabel("连播模式 \(pm?.playMode.displayName ?? "")")
+        .accessibilityIdentifier("player_play_mode")
+    }
+
+    private var playModeSymbol: String {
+        switch pm?.playMode ?? .sequence {
+        case .sequence, .repeatAll: return "repeat"
+        case .repeatOne: return "repeat.1"
+        case .stopAfterChapter: return "stop.circle"
+        }
+    }
+
+    private var volumeRow: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "speaker.fill")
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.75))
+            SystemVolumeSlider()
+                .frame(height: 32)
+            Image(systemName: "speaker.wave.3.fill")
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.75))
+        }
+        .padding(.top, 2)
+    }
+
+    /// 底行：左 iPhone 输出（AirPlay 路由），右三图标本章小结/目录/文稿。
+    private var bottomRow: some View {
+        HStack(spacing: 0) {
+            RoutePickerButton()
+                .frame(width: 44, height: 44)
+                .accessibilityLabel("输出设备")
+                .accessibilityIdentifier("player_route")
+            Spacer()
+            bottomIcon("text.book.closed", label: "本章小结",
+                       identifier: "player_summary", active: false) {
+                activeSheet = .summary
+            }
+            bottomIcon("list.bullet", label: "目录",
+                       identifier: "player_chapters", active: false) {
+                activeSheet = .chapters
+            }
+            bottomIcon(showTranscriptPage ? "doc.text.fill" : "doc.text",
+                       label: "文稿",
+                       identifier: "player_transcript",
+                       active: showTranscriptPage) {
+                showTranscriptPage.toggle()
+                if showTranscriptPage { autoGenerateTranscriptIfDownloaded() }
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    private func bottomIcon(_ symbol: String, label: String,
+                            identifier: String, active: Bool,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 2) {
+                Image(systemName: symbol)
+                    .font(.title3)
+                    .foregroundStyle(active ? Color.accentColor : .white)
+                Text(label)
+                    .font(.caption2)
+                    .foregroundStyle(active ? Color.accentColor : .white.opacity(0.85))
+            }
+            .frame(width: 60, height: 48)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel(label)
+        .accessibilityIdentifier(identifier)
+    }
+
+    private func errorBanner(_ playbackError: String) -> some View {
+        VStack(spacing: 6) {
+            Text("第 \((pm?.currentChapterIdx ?? 0) + 1) 章播放失败 · \(playbackError)")
+                .font(.caption)
+                .foregroundStyle(.red)
+                .multilineTextAlignment(.center)
+            HStack {
+                Button("重试") { pm?.retryCurrentChapter() }
+                if let pm, pm.currentChapterIdx + 1 < pm.currentChapters.count {
+                    Button("跳过本章") { pm.nextChapter() }
+                }
+            }
+            .font(.caption.bold())
+            .buttonStyle(.bordered)
+        }
+        .padding(.bottom, 6)
+    }
+
+    // MARK: - 定时菜单辅助（沿用旧播放页逻辑）
 
     private func timerStatusText(_ pm: PlaybackManager) -> String {
         switch pm.sleepConfig.mode {
@@ -453,7 +798,8 @@ struct PlayerScreen: View {
     }
 
     private func applyTimer(_ pm: PlaybackManager, mode: SleepTimerMode,
-                            chapters: Int? = nil, minutes: Int? = nil, minuteOfDay: Int? = nil) {
+                            chapters: Int? = nil, minutes: Int? = nil,
+                            minuteOfDay: Int? = nil) {
         var config = pm.sleepConfig
         config.mode = mode
         if let chapters { config.chapters = chapters }
@@ -473,190 +819,8 @@ struct PlayerScreen: View {
         }
     }
 
-    var body: some View {
-        NavigationStack {
-            GeometryReader { geo in
-                ScrollView {
-                VStack(spacing: 14) {
-                    CoverImage(url: pm?.coverUrl,
-                               size: Self.coverSize(availableHeight: geo.size.height
-                                                    - ((pm?.subtitles.isEnabled ?? false) ? 106 : 0)
-                                                    - (transcriptVisible ? 246 : 0)),
-                               source: pm?.currentAlbum?.source, tint: $coverTint)
+    // MARK: - 书架星星
 
-                    VStack(spacing: 4) {
-                        if let pm, !pm.currentChapters.isEmpty {
-                            Text("第 \(pm.currentChapterIdx + 1) 章 / 共 \(pm.currentChapters.count) 章")
-                                .font(.subheadline).foregroundStyle(.secondary)
-                        }
-                        Text(pm?.currentChapterTitle ?? "").font(.title2.bold()).lineLimit(2)
-                            .multilineTextAlignment(.center).padding(.horizontal)
-                    }
-
-                    subtitleCard
-                    transcriptCard
-
-                    // v2.0.0：封面缩至 3/4 后整体布局上移，进度条落在屏幕中间偏下
-                    Spacer(minLength: 0)
-
-                    // v1.4.3 · P0（取证 D）：播放失败非阻断提示——不打断界面、可重试
-                    //（此前 .failed 完全静默，点章失败用户无感知）
-                    if let playbackError = pm?.playbackError {
-                        VStack(spacing: 6) {
-                            Text("第 \((pm?.currentChapterIdx ?? 0) + 1) 章播放失败 · \(playbackError)")
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                                .multilineTextAlignment(.center)
-                            HStack {
-                                Button { pm?.retryCurrentChapter() } label: {
-                                    Text("重试")
-                                }
-                                if let pm, pm.currentChapterIdx + 1 < pm.currentChapters.count {
-                                    Button("跳过本章") { pm.nextChapter() }
-                                }
-                            }
-                            .font(.caption.bold())
-                            .buttonStyle(.bordered)
-                        }
-                        .padding(.horizontal, 24)
-                    }
-
-                    // build 45 · CI 第一轮（反馈 2a）：加载中间态——点章到就绪之间
-                    // 的可感知反馈；此前这段区间完全静默（H 空窗根因之一）。
-                    if pm?.isChapterLoading == true, pm?.playbackError == nil {
-                        Text("加载中…")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    // 进度区隔离子视图：currentPositionMs 每秒跳动，只重绘进度条与时间，
-                    // 不牵连封面/工具行玻璃/菜单整页重算。
-                    if let pm {
-                        PlayerProgressSection(pm: pm)
-                    }
-
-                    // 播放器控制行 5 键：上/下章分列两端，15 秒后退/前进置于中间。
-                    HStack(spacing: max(4, min(20, (geo.size.width - 270) / 4))) {
-                        Button { pm?.previousChapter() } label: {
-                            Image(systemName: "backward.end.fill").font(.title).frame(width: 44, height: 44)
-                        }
-                        .accessibilityLabel("上一章")
-                        .accessibilityIdentifier("player_previous_chapter")
-                        Button { pm?.seekRelative(-Int64(step * 1000)) } label: {
-                            Image(systemName: "gobackward").font(.system(size: 30))
-                                .overlay(Text("\(step)").font(.caption2.bold())).frame(width: 44, height: 44)
-                        }
-                        .accessibilityLabel("后退\(step)秒")
-                        .accessibilityIdentifier("player_seek_back_15")
-                        Button { pm?.togglePlayPause() } label: {
-                            Image(systemName: (pm?.isPlaying ?? false) ? "pause.circle.fill" : "play.circle.fill")
-                                .font(.system(size: 76))
-                                .foregroundStyle(Color.accentColor)
-                        }
-                        // build 45 · CI 第一轮（反馈 2c）：播放/暂停按钮此前只有 SF
-                        // Symbol 无文本——XCUITest「暂停」断言永不命中（H 播放态判据
-                        // 锚错）。补 accessibilityLabel（同时是 VoiceOver 正确行为）
-                        // + 稳定 identifier。
-                        .accessibilityLabel((pm?.isPlaying ?? false) ? "暂停" : "播放")
-                        .accessibilityIdentifier("player_play_pause")
-                        .onLongPressGesture(minimumDuration: 0.3, perform: { pm?.temporaryRate(true) }, onPressingChanged: { if !$0 { pm?.temporaryRate(false) } })
-                        Button { pm?.seekRelative(Int64(step * 1000)) } label: {
-                            Image(systemName: "goforward").font(.system(size: 30))
-                                .overlay(Text("\(step)").font(.caption2.bold())).frame(width: 44, height: 44)
-                        }
-                        .accessibilityLabel("前进\(step)秒")
-                        .accessibilityIdentifier("player_seek_forward_15")
-                        Button { pm?.nextChapter() } label: {
-                            Image(systemName: "forward.end.fill").font(.title).frame(width: 44, height: 44)
-                        }
-                        .accessibilityLabel("下一章")
-                        .accessibilityIdentifier("player_next_chapter")
-                    }
-                    .foregroundStyle(.primary)
-
-                    tools
-                    // v2.0.0：底部只留少量弹性，上方 Spacer 吸收剩余高度
-                    Spacer(minLength: 0)
-                        .frame(maxHeight: 36)
-                }
-                .frame(width: geo.size.width).frame(minHeight: geo.size.height)
-                }
-                .background(LinearGradient(colors: [coverTint.opacity(0.24), Color(.systemBackground)], startPoint: .top, endPoint: .center))
-            }
-            .navigationTitle(pm?.currentAlbumTitle ?? "")
-            .navigationBarTitleDisplayMode(.inline)
-            // v2.4.6：新的播放失败（错误文案变化）记一次匿名计数，不含原文。
-            .onChange(of: pm?.playbackError) { _, err in
-                guard let err, err != recordedError else { return }
-                recordedError = err
-                let code = err.contains("付费") || err.contains("VIP") ? "PAID"
-                    : err.contains("网络") || err.contains("连接") ? "NETWORK" : "PLAYBACK"
-                UsageTracker.shared.recordPlayFailure(code)
-            }
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button { toggleFavorite() } label: {
-                        Image(systemName: isFavorite ? "heart.fill" : "heart")
-                            // 与详情页爱心统一：实心 accent 蓝、空心 secondary。
-                            .foregroundStyle(isFavorite ? Color.accentColor : Color.secondary)
-                    }.accessibilityLabel(isFavorite ? "取消收藏" : "收藏")
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { dismiss() }
-                }
-            }
-            // build 23：四个 `.sheet(isPresented:)` 合并为单枚举驱动的 `.sheet(item:)`——
-            // 同一视图链上多个 sheet 修饰符只有最后挂载的可靠生效（SwiftUI 已知限制），
-            // build 22 真机表现为倍速/章节弹窗点不出来；`sheet(item:)` 是官方推荐形态。
-            // ShareLink 与 .task 保持不动（非弹窗呈现机制）。
-            // build 26（倍速真机隔离设计）：弹窗内容闭包改为**呈现时非可选捕获**——
-            // 原四个 case 读写全走 pm?.xxx 可选链，pm 为 nil 时静默无操作（与真机现象
-            // 「面板弹出正常、选择后按钮数字与语速均不变」完全吻合，静态审查无法区分）。
-            // 捕获非可选引用后：pm 非 nil 则写入链路无静默失败可能；
-            // pm 为 nil 则直接显示诊断视图（用户截图即定位断点）。
-            .sheet(item: $activeSheet) { sheet in
-                Group {
-                    if let pm {
-                        switch sheet {
-                        case .chapters:
-                            ChapterListSheet(
-                                chapters: pm.currentChapters,
-                                currentIdx: pm.currentChapterIdx,
-                                completed: ListeningLibrary.shared.completed(bookKey)
-                            ) { idx in
-                                pm.playChapter(at: idx)
-                            }
-                        case .settings:
-                            PlayerSettingsSheet(
-                                introSec: pm.introSkipSeconds, outroSec: pm.outroSkipSeconds,
-                                onIntroChange: { sec in pm.setIntroSkip(sec) },
-                                onOutroChange: { sec in pm.setOutroSkip(sec) }
-                            ).id(pm.currentAlbum?.listeningKey)
-                        }
-                    } else {
-                        // build 26 诊断占位：真机上若出现此视图 = pm 在弹窗上下文为 nil
-                        //（写入链路死亡的可选链分支被显式化），请截图反馈直接定位。
-                        ContentUnavailableView("播放器未就绪", systemImage: "exclamationmark.triangle",
-                            description: Text("诊断信息：播放管理器为空，请截图反馈"))
-                    }
-                }
-            }
-        }
-        .task(id: favoriteKey) {
-            // Bug 2：收藏态从数据库初始化（原为固定 false）
-            await refreshFavorite()
-        }
-        .onAppear {
-            // 详情页可能刚切换收藏；每次打开播放页都回读仓库同步爱心状态。
-            Task { await refreshFavorite() }
-            refreshTranscriptVisibility()
-        }
-        .onChange(of: transcriptKey) { _, _ in
-            refreshTranscriptVisibility()
-        }
-    }
-
-    /// 收藏定位键：当前专辑变化时重新查库
     private var favoriteKey: String {
         "\(pm?.currentAlbum?.source ?? "")|\(pm?.currentAlbum?.albumId ?? 0)"
     }
@@ -666,8 +830,6 @@ struct PlayerScreen: View {
               let repo = container?.albumRepository else { return }
         isFavorite = await repo.isFavorite(src: album.source, albumId: album.albumId)
     }
-
-
 
     private func toggleFavorite() {
         guard let album = pm?.currentAlbum,
@@ -679,59 +841,80 @@ struct PlayerScreen: View {
             } else {
                 await repo.addFavorite(album: album)
             }
-            // 以库为准回读，避免并发态错位
             isFavorite = await repo.isFavorite(src: album.source, albumId: album.albumId)
         }
     }
-
-    /// 一页布局封面尺寸：为标题/进度/控制/功能区预留约 300pt，剩余空间给封面，
-    /// 夹在 120–280pt 之间，避免小屏溢出或大屏封面过大。
-    private static func coverSize(availableHeight h: CGFloat) -> CGFloat {
-        // v2.0.0：封面缩小到原先的 3/4（280→210，上限同步收敛）
-        min(230, max(100, h - 435))
-    }
-
-    func formatMs(_ ms: Int64) -> String {
-        let sec = ms / 1000
-        let m = sec / 60
-        let s = sec % 60
-        return String(format: "%02d:%02d", m, s)
-    }
-
-    /// build 21 · 反馈 1：ShareLink 的分享文案。
-    private var shareText: String {
-        let title = pm?.currentAlbumTitle ?? ""
-        return title.isEmpty ? "推荐使用橘听" : "我在橘听听《\(title)》，推荐给你"
-    }
 }
 
-/// 播放页进度区（隔离 1Hz 进度刷新）。
+/// 进度区（隔离 1Hz 刷新）：进度条 + 两端时间，倍速胶囊居中叠在进度行。
 private struct PlayerProgressSection: View {
     let pm: PlaybackManager
+    let speedMenu: AnyView
+
+    init<SpeedMenu: View>(pm: PlaybackManager, speedMenu: SpeedMenu) {
+        self.pm = pm
+        self.speedMenu = AnyView(speedMenu)
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
+        VStack(spacing: 2) {
             DotProgress(
-                value: pm.durationMs > 0 ? Double(pm.currentPositionMs) / Double(pm.durationMs) : 0,
+                value: pm.durationMs > 0
+                    ? Double(pm.currentPositionMs) / Double(pm.durationMs) : 0,
                 buffered: pm.bufferedFraction,
                 onSeek: { pct in
                     pm.seek(to: Int64(Double(pm.durationMs) * pct))
                 }
             )
-            .frame(height: 40)
-            .padding(.horizontal)
-
-            HStack {
-                Text(formatMs(pm.currentPositionMs)).font(.caption).monospacedDigit()
-                    .accessibilityIdentifier("player_time_label")
-                Spacer()
-                Text(formatMs(pm.durationMs)).font(.caption).monospacedDigit()
+            .frame(height: 36)
+            ZStack {
+                HStack {
+                    Text(formatMs(pm.currentPositionMs))
+                        .font(.caption).monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.8))
+                        .accessibilityIdentifier("player_time_label")
+                    Spacer()
+                    Text(formatMs(pm.durationMs))
+                        .font(.caption).monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.8))
+                }
+                speedMenu
             }
-            .padding(.horizontal)
         }
     }
 
     private func formatMs(_ ms: Int64) -> String {
         let sec = ms / 1000
         return String(format: "%02d:%02d", sec / 60, sec % 60)
+    }
+}
+
+/// 系统音量条（参照 Coda IOSSystemVolumeSlider：MPVolumeView 拥有滑块
+/// 本体与手势，SwiftUI 只做容器；隐藏路由钮，路由走底行输出钮）。
+private struct SystemVolumeSlider: UIViewRepresentable {
+    func makeUIView(context: Context) -> MPVolumeView {
+        let view = MPVolumeView(frame: .zero)
+        view.showsRouteButton = false
+        view.tintColor = .white
+        return view
+    }
+
+    func updateUIView(_ uiView: MPVolumeView, context: Context) {
+        uiView.tintColor = .white
+    }
+}
+
+/// iPhone 输出 / AirPlay 路由钮（MPVolumeView 只显示路由钮形态）。
+private struct RoutePickerButton: UIViewRepresentable {
+    func makeUIView(context: Context) -> MPVolumeView {
+        let view = MPVolumeView(frame: .zero)
+        view.showsVolumeSlider = false
+        view.showsRouteButton = true
+        view.tintColor = .white
+        return view
+    }
+
+    func updateUIView(_ uiView: MPVolumeView, context: Context) {
+        uiView.tintColor = .white
     }
 }
