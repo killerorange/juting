@@ -83,8 +83,8 @@ struct PlayerScreen: View {
             }
         }
         .foregroundStyle(.white)
-        .animation(.smooth(duration: 0.45), value: showTranscriptPage)
-        .animation(.smooth(duration: 0.48), value: pm?.isPlaying ?? false)
+        .animation(.smooth(duration: 0.38), value: showTranscriptPage) // Coda PortraitPageMotion: artwork .30 / header .40
+        .animation(.easeInOut(duration: 0.3), value: pm?.isPlaying ?? false) // Coda NowPlayingPortraitArtwork
         .onChange(of: pm?.playbackError) { _, err in
             guard let err, err != recordedError else { return }
             recordedError = err
@@ -200,8 +200,10 @@ struct PlayerScreen: View {
             Spacer(minLength: 8)
             CoverImage(url: pm?.coverUrl, size: coverSize,
                        source: pm?.currentAlbum?.source)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .shadow(color: .black.opacity(0.45), radius: 24, y: 12)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .shadow(color: .black.opacity((pm?.isPlaying ?? false) ? 0.34 : 0.18),
+                        radius: (pm?.isPlaying ?? false) ? 26 : 14,
+                        y: (pm?.isPlaying ?? false) ? 15 : 8)
                 .scaleEffect((pm?.isPlaying ?? false) ? 1 : 0.93)
                 .matchedGeometryEffect(id: "player_cover", in: coverNamespace)
             Spacer(minLength: 16)
@@ -250,9 +252,9 @@ struct PlayerScreen: View {
         HStack(spacing: 12) {
             // 点小封面收起播放页、缩回迷你条回原页继续播放。
             Button { dismiss() } label: {
-                CoverImage(url: pm?.coverUrl, size: 56,
+                CoverImage(url: pm?.coverUrl, size: 64,
                            source: pm?.currentAlbum?.source)
-                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
                     .matchedGeometryEffect(id: "player_cover", in: coverNamespace)
             }
@@ -773,7 +775,7 @@ struct PlayerScreen: View {
                     .font(.caption2)
                     .foregroundStyle(active ? Color.accentColor : .white.opacity(0.85))
             }
-            .frame(width: 60, height: 48)
+            .frame(width: 60, height: 50)
             .contentShape(Rectangle())
         }
         .accessibilityLabel(label)
