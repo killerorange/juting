@@ -170,7 +170,7 @@ jobs:
           echo "OK 正式 IPA 无测试包"
           IPA_BYTES=$(stat -f%z "artifact/$IPA_NAME")
           BASELINE=1762038
-          echo "IPA 字节: $IPA_BYTES（v1.1.0 基准 $BASELINE，差 $((IPA_BYTES - BASELINE))）"
+          echo "IPA 字节: ${IPA_BYTES}（v1.1.0 基准 ${BASELINE}，差 $((IPA_BYTES - BASELINE))）"
 
       - name: Upload artifact
         if: success()
