@@ -88,7 +88,7 @@
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>用于把收听统计分享图保存到你的相册</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>用于边听边看字幕，把正在播放的声音实时转成文字</string>
+	<string>用于边听边看字幕和生成整章文稿，把播放的声音转成文字</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
