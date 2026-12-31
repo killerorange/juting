@@ -141,7 +141,7 @@ struct ShelfScreen: View {
         let _ = ListeningLibrary.shared.revision
         let lookup = Dictionary(histories.map { ($0.toAlbum().listeningKey, $0) }, uniquingKeysWith: { a, _ in a })
         if books.isEmpty {
-            ContentUnavailableView("还没有收藏", systemImage: "books.vertical", description: Text("在播放器点爱心收藏书籍"))
+            ContentUnavailableView("还没有收藏", systemImage: "books.vertical", description: Text("去「搜索」找书，在播放器点爱心收藏到书架"))
         } else {
             GeometryReader { geometry in
                 ScrollView {
