@@ -74,7 +74,9 @@ struct PlayerScreen: View {
         .accessibilityIdentifier("player_subtitles")
     }
 
-    /// 字幕区：最近几句 + 正在识别的尾巴，自动滚到底跟随。
+    /// 字幕区：最近几句（引擎只保留 12 行、id 稳定）+ 正在识别的尾巴。
+    /// 只在新行提交时无动画滚到底：partial 高频更新不触发滚动/重绘整表
+    /// （原 40 行 offset 身份 + 0.2 秒滚动动画是卡顿来源之一）。
     @ViewBuilder
     private var subtitleCard: some View {
         if let pm, pm.subtitles.isEnabled {
@@ -82,8 +84,8 @@ struct PlayerScreen: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(engine.lines.enumerated()), id: \.offset) { _, line in
-                            Text(line)
+                        ForEach(engine.lines) { line in
+                            Text(line.text)
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -108,15 +110,8 @@ struct PlayerScreen: View {
                     }
                     .padding(12)
                 }
-                .onChange(of: engine.partial) { _, _ in
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        proxy.scrollTo("subtitle_bottom", anchor: .bottom)
-                    }
-                }
-                .onChange(of: engine.lines.count) { _, _ in
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        proxy.scrollTo("subtitle_bottom", anchor: .bottom)
-                    }
+                .onChange(of: engine.lines.last?.id) { _, _ in
+                    proxy.scrollTo("subtitle_bottom", anchor: .bottom)
                 }
             }
             .frame(height: 92)
