@@ -137,7 +137,7 @@ struct BiliImportScreen: View {
             if preview.paid {
                 Text(BiliSource.paidImportRejectMessage)
                     .font(.caption)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(.secondary)
                     .padding(.vertical, 4)
             } else {
                 HStack(spacing: 12) {
