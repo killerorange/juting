@@ -2,9 +2,9 @@ import SwiftUI
 import SwiftData
 import UIKit
 
-/// 橘听根界面：底栏「书架 / 发现 / 设置」+ 右侧独立搜索圆圈，默认打开书架。
-/// 书架 = 收藏书籍；发现 = 榜单/评书/小说分段浏览；搜索圆圈 = 独立搜索页；
-/// 设置 = 听书历史、外观、缓存与关于。
+/// 橘听根界面：底栏「听书 / 设置」+ 右侧独立搜索圆圈，默认打开听书。
+/// 听书 = 大标题下分段胶囊「书架 | 发现」+ 右上…菜单（下载/历史/书架管理）；
+/// 搜索圆圈 = 独立搜索页；设置 = 资料卡统计/外观/AI小结/清理缓存/备份/关于。
 /// 液态玻璃只用控件层：iOS 26 原生 TabView 底栏 + 迷你播放条材质，
 /// 正文区保持简约，白蓝基调（系统蓝强调，橙只留图标/默认头像）。
 /// 无启动页：冷启动直接进书架，预热与恢复会话都在后台跑，不阻塞首屏。
@@ -20,19 +20,13 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             TabView(selection: $selectedTab) {
-                Tab("书架", systemImage: "books.vertical", value: 0) {
-                    ShelfScreen()
+                Tab("听书", systemImage: "headphones", value: 0) {
+                    ListeningHomeScreen(onOpenPlayer: { showPlayer = true })
                 }
-                Tab("发现", systemImage: "safari", value: 1) {
-                    DiscoverScreen(
-                        onOpenAlbum: { _ in },
-                        onOpenPlayer: { showPlayer = true }
-                    )
-                }
-                Tab("设置", systemImage: "gearshape", value: 2) {
+                Tab("设置", systemImage: "gearshape", value: 1) {
                     MineScreen()
                 }
-                Tab(value: 3, role: .search) {
+                Tab(value: 2, role: .search) {
                     DiscoverScreen(
                         mode: .search,
                         onOpenAlbum: { _ in },
@@ -47,7 +41,7 @@ struct ContentView: View {
                 // 搜索 Tab / 选择模式隐藏迷你播放条：此前抬高到搜索框上方
                 // 会挡结果列表，选择模式会与底部操作条叠层挡行；
                 // 隐藏只是不显示，播放不中断，离开后恢复。
-                if selectedTab != 3 && !miniPlayerHiddenForSelection {
+                if selectedTab != 2 && !miniPlayerHiddenForSelection {
                     MiniPlayerBar(onTap: { showPlayer = true })
                         // iOS 26 浮动底栏上方留呼吸间距，避免与底栏重叠。
                         .padding(.bottom, 72)
@@ -74,7 +68,7 @@ struct ContentView: View {
             case HomeShortcuts.actionResume:
                 showPlayer = true
             case HomeShortcuts.actionSearch:
-                selectedTab = 3
+                selectedTab = 2
             default:
                 break
             }
