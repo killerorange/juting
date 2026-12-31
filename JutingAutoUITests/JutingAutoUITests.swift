@@ -1,0 +1,106 @@
+import XCTest
+
+/// 橘听模拟器 UI 测试（自动测试推广首批）。
+/// 种子数据由 DEBUG 专属 `-JutingUITestSeed` 注入（正式包不编译该代码），
+/// 不绑实时网络：详情章节接口对种子源本地抛错，断言只看导航与爱心状态。
+/// 每步截图 keepAlways，CI 随 xcresult 上传供亲眼检查白屏/重叠/错位。
+/// 真机项不在此测：在线起播切章、后台播放、锁屏控制、字幕权限、
+/// LiveContainer 容器文件可见性。
+final class JutingAutoUITests: XCTestCase {
+    private var app: XCUIApplication!
+
+    override func setUp() async throws {
+        continueAfterFailure = false
+        app = XCUIApplication()
+        app.launchArguments += ["-JutingUITestSeed"]
+        app.launch()
+    }
+
+    private func screenshot(_ name: String) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    private func element(_ identifier: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(identifier: identifier).firstMatch
+    }
+
+    func testMainFlowWithScreenshots() {
+        // 1) 书架首屏：种子书 + 迷你播放条（第 3 章续听态）
+        let seedBook = element("shelf_book_uitest:990001")
+        XCTAssertTrue(seedBook.waitForExistence(timeout: 10), "书架种子书未出现")
+        XCTAssertTrue(app.tabBars.buttons["书架"].exists)
+        XCTAssertTrue(app.tabBars.buttons["发现"].exists)
+        XCTAssertTrue(app.tabBars.buttons["设置"].exists)
+        screenshot("01-shelf")
+
+        // 2) 详情页：爱心为已加入态（移出书架），点按切到未加入再切回
+        seedBook.tap()
+        XCTAssertTrue(element("album_screen_title").waitForExistence(timeout: 10),
+                      "详情页未打开")
+        let heart = element("album_favorite_toggle")
+        XCTAssertTrue(heart.waitForExistence(timeout: 5), "详情页爱心未出现")
+        XCTAssertEqual(heart.label, "移出书架", "种子书应在书架，爱心实心态")
+        screenshot("02-album-detail-heart-on")
+        heart.tap()
+        XCTAssertTrue(app.buttons["加入书架"].waitForExistence(timeout: 5),
+                      "点爱心后应切未加入态")
+        screenshot("03-album-detail-heart-off")
+        app.buttons["加入书架"].tap()
+        XCTAssertTrue(app.buttons["移出书架"].waitForExistence(timeout: 5),
+                      "再点爱心应切回已加入态")
+
+        // 返回书架，点迷你播放条进播放页，爱心状态与详情同步
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(seedBook.waitForExistence(timeout: 10), "返回书架失败")
+        // 迷你条章节名唯一（书架卡片只有书名），点它进播放页
+        let miniChapter = app.staticTexts["第3章 种子章节"].firstMatch
+        XCTAssertTrue(miniChapter.waitForExistence(timeout: 5), "迷你播放条未出现")
+        miniChapter.tap()
+        let playerHeart = app.buttons["取消收藏"]
+        XCTAssertTrue(playerHeart.waitForExistence(timeout: 10),
+                      "播放页爱心应与详情同步为已收藏")
+        screenshot("04-player-heart-on")
+        playerHeart.tap()
+        XCTAssertTrue(app.buttons["收藏"].waitForExistence(timeout: 5),
+                      "播放页点爱心应切未收藏")
+        app.buttons["收藏"].tap()
+        XCTAssertTrue(app.buttons["取消收藏"].waitForExistence(timeout: 5))
+        app.buttons["完成"].tap()
+
+        // 3) 发现页（只断言页面骨架，不等实时榜单数据）
+        app.tabBars.buttons["发现"].tap()
+        XCTAssertTrue(app.navigationBars["发现"].waitForExistence(timeout: 10),
+                      "发现页未出现")
+        screenshot("05-discover")
+
+        // 4) 搜索圆圈：点底栏右侧搜索入口进搜索页
+        let searchTab = app.tabBars.buttons["搜索"]
+        if searchTab.exists {
+            searchTab.tap()
+        } else {
+            // iOS 26 搜索圆圈无文字标签时点底栏最右侧区域
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.94)).tap()
+        }
+        XCTAssertTrue(app.navigationBars["搜索"].waitForExistence(timeout: 10),
+                      "搜索页未出现")
+        screenshot("06-search")
+        if app.buttons["取消"].exists { app.buttons["取消"].tap() }
+
+        // 5) 设置页资料卡 → 收听统计
+        XCTAssertTrue(app.tabBars.buttons["设置"].waitForExistence(timeout: 10))
+        app.tabBars.buttons["设置"].tap()
+        XCTAssertTrue(element("profile_avatar").waitForExistence(timeout: 10),
+                      "设置资料卡未出现")
+        XCTAssertTrue(app.staticTexts["收听时长"].exists)
+        screenshot("07-settings-profile")
+        app.staticTexts["收听时长"].tap()
+        XCTAssertTrue(app.navigationBars["收听统计"].waitForExistence(timeout: 10),
+                      "收听统计页未出现")
+        XCTAssertTrue(app.staticTexts["单书排行"].waitForExistence(timeout: 5),
+                      "统计页种子排行未出现")
+        screenshot("08-listening-stats")
+    }
+}
