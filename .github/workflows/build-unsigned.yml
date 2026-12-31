@@ -170,8 +170,9 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: 橘听 ${{ github.ref_name }}
           body: |
-            橘听：原生听书软件（未签名 IPA，自签安装）。底栏只有「听书 / 我」，数据来源 tingyouba 听友源。
-            基于开源项目 tangxl00/tingshu（MIT 协议）改造，署名见仓库 LICENSE 与应用内「我」页。
+            橘听 v1.0.1（未签名 IPA，自签安装）。
+            本版改动：底栏改为「书架 / 搜索 / 我」三栏，默认打开书架；原「听书」栏改名「搜索」；书架空状态引导去搜索找书；「我」页移除重复的书架入口。
+            数据来源 tingyouba 听友源。基于开源项目 tangxl00/tingshu（MIT 协议）改造，署名见仓库 LICENSE 与应用内「我」页。
           files: ./artifact/*.ipa
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
