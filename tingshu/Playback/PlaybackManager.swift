@@ -440,6 +440,8 @@ private final class ProxyStreamSessionDelegate: NSObject, URLSessionDataDelegate
 @Observable
 final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoaderDelegate {
     private let player = AVPlayer()
+    /// 边听边看字幕引擎（tap 旁路取 PCM 识别，不改播放/取流链路）。
+    @ObservationIgnored let subtitles = LiveSubtitleEngine()
     /// 真实播放地址解析器（P0-1：占位 URI 经 AVAssetResourceLoaderDelegate 惰性解析）
     private let playbackRepository: PlaybackRepository?
     /// Bug 2：对外只读暴露当前专辑（收藏/历史接线用，原为 private）
@@ -1789,6 +1791,8 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
             }
         }
         player.replaceCurrentItem(with: item)
+        subtitles.attach(item: item)
+        if autoPlay { subtitles.resume() } else { subtitles.suspend() }
         cachedAudio = cachedFile
         refreshAudioOptions()
         // build 25（对齐安卓 v1.3.0 item 8 applyIntroSkip）：新章起播应用片头跳过秒数；
@@ -1945,6 +1949,7 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
             self.loaderLock.unlock()
             for task in pending { task.cancel() }
             self.player.replaceCurrentItem(with: nil)
+            self.subtitles.detach()
             self.playbackError = message
         }
         if Thread.isMainThread {
@@ -2560,6 +2565,7 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         }
         lastPause = nil
         isPlaying = true
+        subtitles.resume()
         // build 27：先置播放态再 applyRate（guard isPlaying 语义要求）
         applyRate()
         // 重复 play（锁屏/中断恢复）不得覆盖未结算起点丢时长；
@@ -2574,6 +2580,7 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         if isPlaying { lastPause = Int64(Date().timeIntervalSince1970 * 1000) }
         player.pause()
         isPlaying = false
+        subtitles.suspend()
         updateDownloadPlaybackGate()
         if currentChapterIsLocalFile {
             scheduleNextChapterPrefetch()
@@ -2676,6 +2683,7 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
             return
         }
         let clamped = max(0, min(positionMs, durationMs))
+        subtitles.discontinuity()
         player.seek(to: CMTime(seconds: Double(clamped) / 1000.0, preferredTimescale: 1000))
         currentPositionMs = clamped
         updateNowPlaying()
