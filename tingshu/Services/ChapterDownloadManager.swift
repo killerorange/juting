@@ -208,6 +208,8 @@ final class ChapterDownloadManager {
         records.remove(at: i)
         rebuildIndex()
         saveRecords()
+        // 删下载连带删文稿并取消生成（文稿与本地音频绑定）。
+        ChapterTranscriptManager.shared.deleteTranscript(key: id)
         processNext()
     }
 
@@ -254,6 +256,9 @@ final class ChapterDownloadManager {
         operationError = failedIds.isEmpty
             ? nil : "有 \(failedIds.count) 章文件删除失败，请重试"
         records.removeAll { ids.contains($0.id) && !failedIds.contains($0.id) }
+        for id in ids where !failedIds.contains(id) {
+            ChapterTranscriptManager.shared.deleteTranscript(key: id)
+        }
         for folder in folders { Self.removeFolderIfEmpty(folder) }
         rebuildIndex()
         saveRecords()
@@ -341,6 +346,13 @@ final class ChapterDownloadManager {
         rebuildIndex()
         saveRecords()
         processNext()
+        if records[i].state == .done {
+            // 已下载章自动生成文稿（串行队列，未授权不弹窗）。
+            let record = records[i]
+            ChapterTranscriptManager.shared.downloadDidFinish(
+                album: record.album, chapter: record.chapter,
+                position: record.position)
+        }
     }
 
     /// 目标路径纯函数：只依赖注册时快照，任意线程可算，不碰 MainActor 状态。
