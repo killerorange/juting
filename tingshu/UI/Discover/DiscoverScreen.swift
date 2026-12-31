@@ -8,30 +8,29 @@ import SwiftData
 /// AlbumScreen（章节即载、点章即播），无任何导入/预览中间页。
 /// 「哪些源参与搜索」仍由「我的→音源管理」开关控制（AggregateSearcher）。
 /// build 48 · 需求 2：分类折叠面板已删——横向分类标签栏常驻（音源切换联动）。
-/// build 48 · 需求 1：历史搜索区改为「聚焦才显示 + 全量换行显示」——截断
-/// 分支（≤8 条自然高度 / >8 条 ScrollView 160pt）删除，聚焦判定隔离在叶子视图。
+/// 橘听：浏览态与搜索态分开。浏览态 = 一级分段（榜单/评书/小说）+ 二级分类条 + 网格；
+/// 点搜索框进入搜索态（历史/热门/结果 + 取消），浏览层隐藏但保留状态。
 /// 搜索框：聚合全部启用音源（AggregateSearcher，与搜索页同一套逻辑）。
 struct DiscoverScreen: View {
+    /// 橘听底栏结构：发现栏只浏览（分段+分类+网格，无搜索框）；
+    /// 右侧搜索圆圈进独立搜索页（历史/大家都在听/结果），两态彻底分开。
+    enum Mode { case discover, search }
+    var mode: Mode = .discover
     @Environment(\.appContainer) private var appContainer
     @State private var viewModel = DiscoverViewModel()
     /// v2.5.6：默认音源改 B站，分类落其「热门推荐」（hot）。
     @State private var selectedCategoryId = "recommend"
     /// v2.4.7 · 三段式：一级分段 id（榜单/评书/小说…），切换时二级 chip 与列表同步刷新。
     @State private var selectedGroupId = "rank"
-    /// v2.5.6 · 胶囊文案跟随所选二级分类：key = 段 id（悦听分类段用 group.id），
-    /// value = 用户手动选中的二级分类名。未选中时胶囊显示段名，选中后显示分类名；
-    /// 切源时整体清空。悦听「推荐」胶囊固定文案，不写此字典。
-    @State private var manualLabels: [String: String] = [:]
-    /// build 48 · 需求 1：搜索框聚焦态——历史搜索区「点击才显示」的显隐开关
-    ///（聚焦 && 未输入 → 显示；失焦 / 输入中 / 搜索结果态 → 隐藏不占位）。
-    /// build 41 教训评估：当时删 @FocusState 的根因是「聚焦翻转触发全 body
-    /// 重渲染，键盘弹起时点书行的 NavigationLink 激活被同帧布局扰动丢弃」。
-    /// b48 需求明确要求聚焦显隐，重新引入——但收焦动作仍走全局 window 级
-    /// recognizer（resignFirstResponder，零额外重渲染），FocusState 只读显隐
-    /// 不做收焦驱动；行导航回归由 DiscoverNavigationUITests A/B 真实点击守卫。
+    /// 橘听：每个一级分段记住上次选中的二级分类（key = 段 id），来回切换不丢。
+    @State private var lastCategoryByGroup: [String: String] = [:]
+    /// 搜索框聚焦态。body 只把 binding 下传给搜索框叶子视图，自己不读，
+    /// 焦点翻转不会引起整页重渲染（build 41 的点书无反应即由此引起）。
     @FocusState private var searchFieldFocused: Bool
+    /// 橘听：搜索态。点搜索框进入，只有「取消」退出。
+    /// 收键盘、滚动、点结果行都不改它，因此点行时页面结构不会变化。
+    @State private var searchActive = false
     @State private var keyword = ""
-    @State private var searchMode = false
     @Query private var favorites: [FavoriteModel]
     @Query private var listened: [HistoryModel]
     @State private var searchRevision = UUID()
@@ -47,7 +46,8 @@ struct DiscoverScreen: View {
         let text = submitted
         isSearching = true
         Task { @MainActor in
-            let outcome = await searcher.search(keyword: text, limitingTo: Set(targets))
+            let outcome = await searcher.search(keyword: text, limitingTo: Set(targets),
+                                                timeout: Self.searchTimeout)
             guard revision == searchRevision else { return }
             searchResults.append(contentsOf: outcome.albums)
             failedSources = outcome.failedSourceNames
@@ -59,11 +59,9 @@ struct DiscoverScreen: View {
     @State private var searchError: String?
     /// build 21 · 反馈 5（Bug C）：逐源容错搜索——失败源收集并如实提示，不拖垮整体
     @State private var failedSources: [String] = []
-    /// v2.5.0 · 发现页四色胶囊：音源蓝，分段依次为青/紫/橙（超出循环）。
-    private static let capsuleColors: [Color] = [.primary] // 苹果原生风格：中性灰底黑字
-    private func capsuleColor(at index: Int) -> Color {
-        Self.capsuleColors[index % Self.capsuleColors.count]
-    }
+    /// 橘听单源搜索的超时。3 秒护栏是多源时代为了不让慢源拖住其他源；
+    /// 现在只有听友，按接口层「10 秒超时 + 换线重试一次」放宽。
+    private static let searchTimeout: Duration = .seconds(22)
 
     /// build 21 · 反馈 7：发现页搜索框同步写入搜索历史
     private let historyStore = SearchHistoryStore()
@@ -130,71 +128,10 @@ struct DiscoverScreen: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                // Search bar
-                HStack(spacing: 12) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                    // build 48 · 需求 1：搜索框抽为叶子视图——焦点态的「读」收敛
-                    // 到 DiscoverSearchField / DiscoverHistoryGate 两个叶子内，
-                    // DiscoverScreen.body 自身不读 searchFieldFocused：
-                    // 焦点翻转只重渲染叶子，不波及书库 List 的行激活
-                    //（build 41 真机回归根因：全 body 重渲染丢弃行导航激活）。
-                    DiscoverSearchField(
-                        keyword: $keyword,
-                        focused: $searchFieldFocused,
-                        onSubmit: { performSearch() }
-                    )
-                    if !keyword.isEmpty {
-                        Button(action: {
-                            searchRevision = UUID()
-                            keyword = ""
-                            submitted = ""
-                            lastOpenedGroup = nil
-                            lastOpenedEdition = nil
-                            openedOrder = [:]
-                            searchMode = false
-                            searchResults = []
-                        }) {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                .padding(.horizontal, 18)
-                // build 46 · 反馈 2（布局）：搜索栏内外纵向 padding 8 → 4——
-                // 压缩「发现」大标题与搜索栏、搜索栏与历史区之间的留白
-                //（真机反馈：搜索框整体上移、压缩顶部空白）。
-                // v2.0.1 · 需求 3：搜索框留白与间距放大 1.5 倍（4→6 / 12→18 / 圆角 10→14）
-                .padding(.vertical, 6)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
-                .clipShape(RoundedRectangle(cornerRadius: 14))
-                .padding(.horizontal)
-                .padding(.vertical, 6)
-                // build 45 · 反馈 4：此前的「搜索栏容器 simultaneousGesture +
-                // 间距区 onTapGesture」两处局部收焦挂载已删除——全局收键盘改走
-                // window 级 UIKit recognizer（GlobalKeyboardDismiss，
-                // cancelsTouchesInView=false 不吞事件），不再需要局部挂载。
-
-                // build 41 · 反馈 ① 注释（build 43 更新；build 45 全局化）：
-                // 容器级 tap 手势被 build 42 CI 六用例证伪（杀死 List 行
-                // NavigationLink 激活）。build 45 起收焦不再依赖任何局部手势：
-                // ① List 滚动收焦：scrollDismissesKeyboard(.immediately)（保留）；
-                // ② 全局点空白收焦：window 级 UITapGestureRecognizer +
-                //    endEditing（cancelsTouchesInView=false，不吞行点击事件）；
-                // ③ 行点击：导航 push 本身收键盘（iOS 默认行为，无需代码）。
-                if searchMode && !keyword.isEmpty {
-                    searchResultsContent
+                if mode == .search {
+                    searchBar
+                    searchContent
                 } else {
-                    // build 48 · 需求 1：历史搜索区「点击才显示」——仅当搜索框
-                    // 聚焦且未输入关键词时挂载（失焦/输入中/搜索结果态均不显示、
-                    // 不占位）。挂载条件读在 DiscoverHistoryGate 叶子内，
-                    // 主视图 body 不读焦点态（build 41 教训：焦点翻转引发的
-                    // 重渲染必须局限在叶子，不能波及书库行导航激活）。
-                    DiscoverHistoryGate(
-                        focused: $searchFieldFocused,
-                        keywordIsEmpty: keyword.isEmpty,
-                        content: historySection
-                    )
                     libraryContent
                 }
             }
@@ -216,7 +153,12 @@ struct DiscoverScreen: View {
             .toolbar(.hidden, for: .navigationBar)
             .onAppear {
                 history = historyStore.all
-                syncSources()
+                if mode == .search {
+                    searchActive = true
+                    searchFieldFocused = true
+                } else {
+                    syncSources()
+                }
             }
         }
         // v1.4.2 · 悦听安全验证迁移 → build 45 · 反馈 3：悦听（ytysxs）全链摘除——
@@ -224,7 +166,135 @@ struct DiscoverScreen: View {
         //（不再有反爬验证源，存量悦听书播放走 describePlaybackError 提示）。
     }
 
-    // MARK: - 搜索历史（build 27：发现页可达展示）
+    // MARK: - 搜索栏与搜索态
+
+    private var searchBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 12) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                DiscoverSearchField(
+                    keyword: $keyword,
+                    focused: $searchFieldFocused,
+                    onActivate: { if !searchActive { searchActive = true } },
+                    onSubmit: { performSearch() }
+                )
+                if !keyword.isEmpty {
+                    Button {
+                        resetSearch()
+                        searchFieldFocused = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityLabel("清除")
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+
+            if searchActive {
+                Button("取消") {
+                    searchFieldFocused = false
+                    resetSearch()
+                }
+                .accessibilityIdentifier("discover_search_cancel")
+            }
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 6)
+    }
+
+    /// 清掉关键词与结果；不改变是否处于搜索态。
+    private func resetSearch() {
+        searchRevision = UUID()
+        keyword = ""
+        submitted = ""
+        searchResults = []
+        searchError = nil
+        failedSources = []
+        isSearching = false
+        lastOpenedGroup = nil
+        lastOpenedEdition = nil
+        openedOrder = [:]
+    }
+
+    /// 搜索态三种内容：未输入 → 历史 + 热门；与已提交词一致 → 结果；
+    /// 正在改词 → 匹配的历史建议。
+    @ViewBuilder
+    private var searchContent: some View {
+        let typed = keyword.trimmingCharacters(in: .whitespaces)
+        if !typed.isEmpty && typed == submitted {
+            VStack(spacing: 0) {
+                searchResultsContent
+            }
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    if typed.isEmpty {
+                        historySection
+                        hotSection
+                    } else {
+                        suggestionSection(typed)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 8)
+                .padding(.bottom, 72)
+            }
+            .scrollDismissesKeyboard(.immediately)
+        }
+    }
+
+    private var hotSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("大家都在听")
+                .font(.subheadline.bold())
+            FlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                ForEach(RecommendationService.defaultDiscoveryKeywords, id: \.self) { kw in
+                    Button {
+                        keyword = kw
+                        performSearch()
+                    } label: {
+                        Text(kw)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(Color(.systemGray5)))
+                    }
+                    .buttonStyle(.pressable)
+                    .fixedSize()
+                }
+            }
+        }
+        .padding(.horizontal)
+    }
+
+    private func suggestionSection(_ typed: String) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach([typed] + historyStore.matching(typed).filter { $0 != typed }, id: \.self) { kw in
+                Button {
+                    keyword = kw
+                    performSearch()
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundStyle(.secondary)
+                        Text(kw == typed ? "搜索「\(kw)」" : kw)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer()
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.pressable)
+            }
+        }
+        .padding(.horizontal)
+    }
 
     /// 「最近搜索」区块（build 36 · 反馈 3 返修）：条目改为不滚动的自适应换行
     /// 胶囊 chip 流式排布（LazyVGrid adaptive，一行放不下自动折到下一行）——
@@ -348,8 +418,7 @@ struct DiscoverScreen: View {
         // v2.5.8：每次切到 B站音源换一组热门大IP混排
         if src == SourceRegistry.BILI { BiliHotIPs.rotate() }
         browseSource = src
-        // v2.5.6：切源清空手动选中的分类文案，胶囊回到段名默认态
-        manualLabels = [:]
+        lastCategoryByGroup = [:]
         selectedCategoryId = DiscoverCatalog.categories(for: src).first?.id ?? ""
         // v2.4.7：切源重置到第一段的第一项（categories 展平首项即第一段首项）。
         selectedGroupId = DiscoverCatalog.groups(for: src).first?.id ?? ""
@@ -462,137 +531,66 @@ struct DiscoverScreen: View {
         )
     }
 
-    @ViewBuilder
-    private var libraryContent: some View {
-        // build 21 · 反馈 6 的分类折叠面板已在 build 48 · 需求 2 删除——
-        // 「分类：热门推荐」入口按钮不再存在，横向分类标签栏常驻显示
-        //（沿用原展开态样式：选中粗体主色 / 未选中次级色，横向滚动）；
-        // 音源选择 Menu 迁至标签栏行首保留（听友FM 5 榜单分类 /
-        // B站 BiliCategories 6 分类，悦听 10 分类；59听书网已下架）。
-        // 分类数据源 categories 取自当前 browseSource——音源切换后
-        // 标签栏随之刷新（switchBrowseSource 重置 selectedCategoryId）。
-        VStack(spacing: 0) {
-            // v2.5.0 · 四色胶囊标签：音源蓝 / 分段青紫橙，四个菜单整组居中，
-            // 字号与搜索提示一致（.body），间距 10pt，文字与箭头 6pt。
-            HStack(spacing: 10) {
-                // v2.5.5：悦听一级只留「推荐 / 分类」两胶囊，连同音源共 3 项，
-                // 沿用四色胶囊样式（居中 / fixedSize / 不滚动），不再超屏。
-                if browseSource == SourceRegistry.YTYSXS {
-                    Menu {
-                        Button {
-                            selectedGroupId = "hot"
-                            selectedCategoryId = "hot"
-                            // v2.5.6：回推荐时清空分类胶囊文案，使其回到「分类」默认态
-                            manualLabels["ytysxs-category"] = nil
-                            Task { await loadCurrent() }
-                        } label: {
-                            Label("热门推荐", systemImage: selectedCategoryId == "hot" ? "checkmark" : "flame")
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text("推荐")
-                                .font(.body)
-                                .fontWeight(selectedCategoryId == "hot" ? .semibold : .regular)
-                            Image(systemName: "chevron.down")
-                                .font(.footnote)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.primary.opacity(0.08))
-                        .clipShape(Capsule())
-                        .overlay(
-                            Capsule()
-                                .stroke(Color.primary.opacity(selectedCategoryId == "hot" ? 0.25 : 0.12), lineWidth: 0.5)
-                        )
-                        .foregroundStyle(Color.primary)
-                    }
-                    .fixedSize()
-                    // v2.5.6：分类胶囊单级扁平 10 个详细类（去掉原嵌套 Menu 的三级结构），
-                    // 选中后胶囊文案跟随所选分类名（默认「分类」）。
-                    Menu {
-                        ForEach(groups.flatMap { $0.categories }) { cat in
-                            Button {
-                                selectedGroupId = groups.first(where: { $0.categories.contains(cat) })?.id ?? ""
-                                selectedCategoryId = cat.id
-                                // v2.5.7：互斥——悦听分类同样只保留当前选中标签
-                                manualLabels = [:]
-                                manualLabels["ytysxs-category"] = cat.name
-                                Task { await loadCurrent() }
-                            } label: {
-                                if selectedCategoryId == cat.id {
-                                    Label(cat.name, systemImage: "checkmark")
-                                } else {
-                                    Text(cat.name)
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text(manualLabels["ytysxs-category"] ?? "分类")
-                                .font(.body)
-                                .fontWeight(selectedCategoryId != "hot" ? .semibold : .regular)
-                            Image(systemName: "chevron.down")
-                                .font(.footnote)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.primary.opacity(0.08))
-                        .clipShape(Capsule())
-                        .overlay(
-                            Capsule()
-                                .stroke(Color.primary.opacity(selectedCategoryId != "hot" ? 0.25 : 0.12), lineWidth: 0.5)
-                        )
-                        .foregroundStyle(Color.primary)
-                    }
-                    .fixedSize()
-                } else {
-                    // 其它音源：沿用原分级胶囊（榜单/评书/小说…）。
-                    ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
-                        Menu {
-                            ForEach(group.categories) { cat in
-                                Button {
-                                    selectedGroupId = group.id
-                                    selectedCategoryId = cat.id
-                                    // v2.5.7：互斥——选本胶囊二级项时清空其余胶囊标签，
-                                    // 其他一级分类恢复默认段名（音源胶囊固定，切源仍全清）。
-                                    manualLabels = [:]
-                                    // v2.5.6：记录该段所选分类名，胶囊文案随之显示
-                                    manualLabels[group.id] = cat.name
-                                    Task { await loadCurrent() }
-                                } label: {
-                                    if selectedGroupId == group.id && selectedCategoryId == cat.id {
-                                        Label(cat.name, systemImage: "checkmark")
-                                    } else {
-                                        Text(cat.name)
-                                    }
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                // v2.5.6：默认显示段名，手动选过二级分类后显示该分类名
-                                Text(manualLabels[group.id] ?? group.name)
-                                    .font(.body)
-                                    .fontWeight(selectedGroupId == group.id ? .semibold : .regular)
-                                Image(systemName: "chevron.down")
-                                    .font(.footnote)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(capsuleColor(at: index).opacity(0.12))
-                            .clipShape(Capsule())
-                            .overlay(
-                                Capsule()
-                                    .stroke(capsuleColor(at: index).opacity(selectedGroupId == group.id ? 0.5 : 0.3), lineWidth: 0.5)
-                            )
-                            .foregroundStyle(capsuleColor(at: index))
-                        }
-                        .fixedSize()
-                    }
+    /// 一级分段（榜单 / 评书 / 小说）与二级分类的选择入口。
+    /// 两层是「先选类、再选项」，任意时刻只有一个分类生效。
+    private var categoryBar: some View {
+        VStack(spacing: 10) {
+            Picker("分类", selection: Binding(
+                get: { selectedGroup?.id ?? "" },
+                set: { selectGroup($0) }
+            )) {
+                ForEach(groups) { group in
+                    Text(group.name).tag(group.id)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .center)
+            .pickerStyle(.segmented)
             .padding(.horizontal)
-            .padding(.vertical, 8)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(categories) { cat in
+                        categoryChip(cat)
+                    }
+                }
+                .padding(.horizontal)
+            }
+            // 换分段时二级条回到最左
+            .id(selectedGroupId)
+        }
+        .padding(.vertical, 6)
+    }
+
+    private func categoryChip(_ cat: DiscoverCategory) -> some View {
+        let selected = cat.id == selectedCategoryId
+        return Button {
+            guard !selected else { return }
+            selectedCategoryId = cat.id
+            lastCategoryByGroup[selectedGroupId] = cat.id
+            Task { await loadCurrent() }
+        } label: {
+            Text(cat.name)
+                .font(.subheadline)
+                .fontWeight(selected ? .semibold : .regular)
+                .foregroundStyle(selected ? Color(.systemBackground) : Color.primary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(Capsule().fill(selected ? Color.primary : Color(.systemGray6)))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func selectGroup(_ id: String) {
+        guard id != selectedGroupId, let group = groups.first(where: { $0.id == id }) else { return }
+        selectedGroupId = id
+        selectedCategoryId = lastCategoryByGroup[id] ?? group.categories.first?.id ?? ""
+        Task { await loadCurrent() }
+    }
+
+    @ViewBuilder
+    private var libraryContent: some View {
+        VStack(spacing: 0) {
+            categoryBar
 
             if let error = viewModel.loadError {
                 VStack(spacing: 12) {
@@ -635,6 +633,8 @@ struct DiscoverScreen: View {
                             }
                     }
                 }
+                // 换分类时网格回到顶部
+                .id(selectedCategoryId)
                 // v2.4.2：下拉刷新——用户可主动更新榜单，不必等启动静默刷新。
                 .refreshable { await loadCurrent() }
                 .scrollDismissesKeyboard(.immediately)
@@ -674,7 +674,9 @@ struct DiscoverScreen: View {
         lastOpenedGroup = nil
         lastOpenedEdition = nil
         openedOrder = [:]
-        searchMode = true
+        searchActive = true
+        keyword = kw
+        searchFieldFocused = false
         isSearching = true
         searchError = nil
         failedSources = []
@@ -699,7 +701,7 @@ struct DiscoverScreen: View {
                 return
             }
             // build 51 · P1-1（质检必修）：增量回填——先到的源先上屏
-            let outcome = await searcher.search(keyword: kw) { partial in
+            let outcome = await searcher.search(keyword: kw, timeout: Self.searchTimeout) { partial in
                 guard revision == searchRevision else { return }
                 searchResults = partial.albums
                 failedSources = partial.failedSourceNames
@@ -714,47 +716,26 @@ struct DiscoverScreen: View {
         }
     }
 
-    // MARK: - build 48 · 需求 1：焦点态隔离叶子视图
+    // MARK: - 焦点态隔离叶子视图
 
-    /// 搜索框叶子视图（焦点态绑定收口点）。
-    ///
-    /// build 41 真机回归：@FocusState 状态翻转触发 DiscoverScreen 全 body
-    /// 重渲染，丢弃进行中的 NavigationLink 行激活（点书无反应）。b48 需求
-    /// 明确要求「聚焦才显示历史区」，故保留 @FocusState，但把焦点态的读写
-    /// 全部隔离在本视图与 DiscoverHistoryGate 两个叶子内——DiscoverScreen.body
-    /// 只写不读焦点态，焦点翻转的重渲染范围止于叶子，不波及书库行激活。
+    /// 搜索框叶子视图：焦点态只在这里读，聚焦时通知父视图进入搜索态。
     private struct DiscoverSearchField: View {
         @Binding var keyword: String
         @FocusState.Binding var focused: Bool
+        let onActivate: () -> Void
         let onSubmit: () -> Void
 
         var body: some View {
             TextField("搜索书名 / 作者 / 主播", text: $keyword)
                 .submitLabel(.search)
-                // build 42 · 任务一：XCUITest 点击探针（DiscoverNavigationUITests 定位用）
                 .accessibilityIdentifier("discover_search_field")
-                // build 48 · 需求 1：聚焦态绑定——仅驱动历史搜索区显隐；
-                // 收焦动作本身仍走全局 window 级 recognizer，不由此处驱动。
                 .focused($focused)
+                .onChange(of: focused) { _, isFocused in
+                    if isFocused { onActivate() }
+                }
                 .onSubmit {
                     onSubmit()
                 }
-        }
-    }
-
-    /// 历史搜索区显隐门卫（叶子视图 · 焦点读隔离）。
-    ///
-    /// 仅「聚焦 && 关键词为空」渲染历史内容，否则完全不渲染（不占位）。
-    /// 焦点态以 FocusState.Binding 下传——只有本视图读焦点，主视图不读。
-    private struct DiscoverHistoryGate<Content: View>: View {
-        @FocusState.Binding var focused: Bool
-        let keywordIsEmpty: Bool
-        let content: Content
-
-        var body: some View {
-            if focused && keywordIsEmpty {
-                content
-            }
         }
     }
 }
