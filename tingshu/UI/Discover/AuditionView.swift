@@ -29,7 +29,7 @@ struct BookTile: View {
                 if let rank {
                     Text("\(rank)").font(.caption.bold()).foregroundStyle(.white)
                         .padding(.horizontal, 7).padding(.vertical, 3)
-                        .background(rank <= 3 ? Color.orange : Color.black.opacity(0.65), in: Capsule())
+                        .background(Color.black.opacity(rank <= 3 ? 0.85 : 0.55), in: Capsule())
                         .padding(4)
                 }
             }
