@@ -11,6 +11,8 @@ struct ShelfScreen: View {
     @State private var openedBook: Album?
     @State private var bookToRemove: FavoriteModel?
     @State private var removed: [RemovedFavorite] = []
+    @State private var removalGeneration = UUID()
+    @State private var removalDismissTask: Task<Void, Never>?
     @State private var saving = false
     @State private var saveError = false
     @State private var playFailed = false
@@ -98,6 +100,7 @@ struct ShelfScreen: View {
                 if let container { container.shelfUpdates.refreshIfStale(container: container) }
             }
             .onDisappear { playRequest = UUID() }
+            .animation(.easeInOut(duration: 0.25), value: removed.count)
         }
     }
 
@@ -188,8 +191,27 @@ struct ShelfScreen: View {
         guard !keys.isEmpty, !saving, let repo = container?.albumRepository else { return }
         saving = true
         defer { saving = false }
-        do { removed = try await repo.deleteFavorites(keys: keys) }
-        catch { saveError = true }
+        do {
+            removed = try await repo.deleteFavorites(keys: keys)
+            scheduleRemovalDismiss()
+        } catch { saveError = true }
+    }
+
+    /// 撤销提示约 4 秒自动消失；重复删除重置计时（新 generation
+    /// 使旧计时失效），窗口内点撤销仍可恢复。
+    @MainActor private func scheduleRemovalDismiss() {
+        removalDismissTask?.cancel()
+        let generation = UUID()
+        removalGeneration = generation
+        removalDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(4))
+            // 撤销进行中不抢先清，等其完成（restore 成功自会清空）
+            while saving, !Task.isCancelled, generation == removalGeneration {
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            guard !Task.isCancelled, generation == removalGeneration else { return }
+            withAnimation { removed = [] }
+        }
     }
 
     @MainActor private func undoRemoval() async {
@@ -198,6 +220,7 @@ struct ShelfScreen: View {
         defer { saving = false }
         do {
             try await repo.restoreFavorites(removed)
+            removalDismissTask?.cancel()
             removed = []
         } catch { saveError = true }
     }
