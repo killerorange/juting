@@ -60,7 +60,7 @@ struct SourceManageScreen: View {
                                     if let ms = SearchLatency.shared.milliseconds[row.id] {
                                         Text(ms < 0 ? "上次搜索不可用" : "上次搜索 \(ms) ms")
                                             .font(.caption2)
-                                            .foregroundStyle(ms < 0 ? Color.red : ms >= 2000 ? Color.orange : Color.secondary)
+                                            .foregroundStyle(ms < 0 ? Color.red : ms >= 2000 ? Color.secondary : Color.secondary)
                                     } else {
                                         Text("尚未搜索").font(.caption2).foregroundStyle(.secondary)
                                     }
@@ -129,7 +129,7 @@ struct SourceManageScreen: View {
         case .ok(let ms):
             Text(ms >= 2000 ? "较慢 · \(ms) ms" : "正常 · \(ms) ms")
                 .font(.caption)
-                .foregroundStyle(ms >= 2000 ? Color.orange : Color.green)
+                .foregroundStyle(ms >= 2000 ? Color.secondary : Color.green)
         case .unavailable:
             Text("不可用")
                 .font(.caption)
