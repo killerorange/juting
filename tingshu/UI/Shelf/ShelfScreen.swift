@@ -2,6 +2,8 @@ import SwiftUI
 import SwiftData
 
 struct ShelfScreen: View {
+    /// v1.3.0 听书页分段内嵌：标题/导航由听书页统一提供。
+    var embedded = false
     @Query(sort: \FavoriteModel.createdAt, order: .reverse) private var favorites: [FavoriteModel]
     @Query(sort: \HistoryModel.updatedAt, order: .reverse) private var histories: [HistoryModel]
     @Environment(\.appContainer) private var container
@@ -69,7 +71,14 @@ struct ShelfScreen: View {
     }
 
     var body: some View {
-        NavigationStack {
+        if embedded {
+            content
+        } else {
+            NavigationStack { content }
+        }
+    }
+
+    private var content: some View {
             VStack(spacing: 0) {
                 if !removed.isEmpty {
                     Button("已从书架删除 \(removed.count) 本，点击撤销") {
@@ -79,8 +88,7 @@ struct ShelfScreen: View {
                 favoritesContent
             }
             .disabled(saving)
-            .navigationTitle("书架")
-            .tabTitleDisplayMode()
+            .modifier(EmbeddedTitleModifier(embedded: embedded, title: "书架"))
             .navigationDestination(item: $openedBook) { AlbumScreen(album: $0) }
             .alert("移出书架？", isPresented: Binding(
                 get: { bookToRemove != nil },
@@ -101,7 +109,6 @@ struct ShelfScreen: View {
             }
             .onDisappear { playRequest = UUID() }
             .animation(.easeInOut(duration: 0.25), value: removed.count)
-        }
     }
 
     @ViewBuilder
