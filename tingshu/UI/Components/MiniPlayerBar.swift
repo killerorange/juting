@@ -111,8 +111,8 @@ struct MiniPlayerBar: View {
                         Button(ListeningLibrary.rate(s)) { pm?.speed = s }
                     }
                 }
-                .glassCard(cornerRadius: 24)
-                .padding(.horizontal, 12)
+                .glassCard(cornerRadius: 26) // Coda iPadChromeCornerRadius
+                .padding(.horizontal, 16) // Coda playerBarHorizontalMargin
             }
         }
     }
@@ -123,7 +123,7 @@ struct MiniPlayerBar: View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.body)
-                .frame(width: 34, height: 44)
+                .frame(width: 40, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
