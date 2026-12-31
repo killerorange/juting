@@ -27,6 +27,9 @@ struct PlayerScreen: View {
     @State private var showTranscriptPage = false
     @State private var recordedError: String?
     @State private var menuMessage: String?
+    /// 自动下载后续章（v1.3.0 从设置页迁入播放页…菜单，设置页不重复）。
+    @AppStorage(AutoDownloadSettings.enabledKey) private var autoDownloadNext = false
+    @AppStorage(AutoDownloadSettings.countKey) private var autoDownloadCount = 5
 
     private var pm: PlaybackManager? { container?.playbackManager }
     private var bookKey: String { pm?.currentAlbum?.listeningKey ?? "" }
@@ -469,6 +472,20 @@ struct PlayerScreen: View {
             } label: {
                 Label("下载后续 10 章", systemImage: "arrow.down.circle.dotted")
             }
+            Toggle(isOn: $autoDownloadNext) {
+                Label("自动下载后续章", systemImage: "arrow.down.circle.dotted")
+            }
+            Menu {
+                Picker("自动下载章数", selection: $autoDownloadCount) {
+                    ForEach(AutoDownloadSettings.allowedCounts, id: \.self) { count in
+                        Text("\(count) 章").tag(count)
+                    }
+                }
+            } label: {
+                Label("自动下载章数（\(autoDownloadCount) 章）",
+                      systemImage: "list.number")
+            }
+            .disabled(!autoDownloadNext)
             Button {
                 menuMessage = "追更提醒已开启：书架会在有新章时显示「更新 N 章」标签。"
             } label: {
