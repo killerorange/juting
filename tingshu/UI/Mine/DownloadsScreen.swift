@@ -65,6 +65,7 @@ struct DownloadsScreen: View {
                     Button("删除", role: .destructive) {
                         bookToDelete = group
                     }
+                    .tint(.red)
                 }
                 .contextMenu {
                     Button("删除整本下载", role: .destructive) {
@@ -175,6 +176,7 @@ private struct BookDownloadsScreen: View {
                             Button("删除", role: .destructive) {
                                 manager.delete(id: record.id)
                             }
+                            .tint(.red)
                         }
                     }
             }
