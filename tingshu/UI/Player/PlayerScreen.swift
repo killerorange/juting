@@ -34,6 +34,7 @@ struct PlayerScreen: View {
             .accessibilityIdentifier("player_chapters")
             // 橘听：单源；定时/倍速改原生弹出菜单（液态玻璃），不弹 sheet。
             timerMenu
+            subtitleButton
             speedMenu
             Button { activeSheet = .settings } label: {
                 VStack(spacing: 3) {
@@ -53,6 +54,76 @@ struct PlayerScreen: View {
         .frame(maxWidth: 460)
         .glassCapsule()
         .padding(.horizontal, 16)
+    }
+
+    /// 字幕开关：开启后实时语音识别当前播放音频，封面下方滚动显示。
+    private var subtitleButton: some View {
+        let enabled = pm?.subtitles.isEnabled ?? false
+        return Button {
+            pm?.subtitles.setEnabled(!enabled)
+        } label: {
+            VStack(spacing: 3) {
+                Image(systemName: enabled ? "captions.bubble.fill" : "captions.bubble")
+                    .font(.title2)
+                    .foregroundStyle(enabled ? Color.accentColor : Color.primary)
+                Text("字幕").font(.footnote)
+            }.frame(maxWidth: .infinity, minHeight: 48).contentShape(Rectangle())
+        }
+        .disabled(pm == nil)
+        .accessibilityLabel(enabled ? "关闭字幕" : "开启字幕")
+        .accessibilityIdentifier("player_subtitles")
+    }
+
+    /// 字幕区：最近几句 + 正在识别的尾巴，自动滚到底跟随。
+    @ViewBuilder
+    private var subtitleCard: some View {
+        if let pm, pm.subtitles.isEnabled {
+            let engine = pm.subtitles
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(engine.lines.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if !engine.partial.isEmpty {
+                            Text(engine.partial)
+                                .font(.body.bold())
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else if engine.lines.isEmpty {
+                            Text(engine.statusText ?? "正在识别…")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if let status = engine.statusText, !engine.lines.isEmpty {
+                            Text(status)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        Color.clear.frame(height: 1).id("subtitle_bottom")
+                    }
+                    .padding(12)
+                }
+                .onChange(of: engine.partial) { _, _ in
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo("subtitle_bottom", anchor: .bottom)
+                    }
+                }
+                .onChange(of: engine.lines.count) { _, _ in
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo("subtitle_bottom", anchor: .bottom)
+                    }
+                }
+            }
+            .frame(height: 92)
+            .frame(maxWidth: 460)
+            .glassCard(cornerRadius: 18)
+            .padding(.horizontal, 16)
+        }
     }
 
     // MARK: - 定时 / 倍速弹出菜单
@@ -173,7 +244,8 @@ struct PlayerScreen: View {
                 ScrollView {
                 VStack(spacing: 14) {
                     CoverImage(url: pm?.coverUrl,
-                               size: Self.coverSize(availableHeight: geo.size.height),
+                               size: Self.coverSize(availableHeight: geo.size.height
+                                                    - ((pm?.subtitles.isEnabled ?? false) ? 106 : 0)),
                                source: pm?.currentAlbum?.source, tint: $coverTint)
 
                     VStack(spacing: 4) {
@@ -184,6 +256,8 @@ struct PlayerScreen: View {
                         Text(pm?.currentChapterTitle ?? "").font(.title2.bold()).lineLimit(2)
                             .multilineTextAlignment(.center).padding(.horizontal)
                     }
+
+                    subtitleCard
 
                     // v2.0.0：封面缩至 3/4 后整体布局上移，进度条落在屏幕中间偏下
                     Spacer(minLength: 0)
