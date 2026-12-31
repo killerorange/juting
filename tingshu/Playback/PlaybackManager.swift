@@ -1101,6 +1101,8 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
             return .replayCurrent
         case .repeatAll:
             return isLast ? .wrapToFirst : .advance
+        case .stopAfterChapter:
+            return .stop
         }
     }
 
@@ -2804,7 +2806,13 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
             // 片尾跳过 = 本章已听完（只跳片尾字幕段）；此前不记标记，
             // 开了片尾跳过的书已听数永远不涨。先记再切章。
             markCurrentChapterFinished()
-            advanceToNextChapter()
+            if playMode == .stopAfterChapter {
+                pause()
+                if durationMs > 0 { currentPositionMs = durationMs }
+                recordHistory(force: true, positionMs: currentPositionMs)
+            } else {
+                advanceToNextChapter()
+            }
         }
     }
 
