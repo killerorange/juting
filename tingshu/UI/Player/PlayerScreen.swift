@@ -17,6 +17,8 @@ struct PlayerScreen: View {
     @State private var coverTint = Color.secondary
     @State private var activeSheet: PlayerSheet?
     @State private var isFavorite = false
+    /// 文稿卡显隐：有文稿/生成中打开播放页自动显示，与实时字幕二选一。
+    @State private var transcriptVisible = false
     /// v2.4.6：播放失败计数去抖（同一条错误只记一次）。
     @State private var recordedError: String?
 
@@ -35,6 +37,7 @@ struct PlayerScreen: View {
             // 橘听：单源；定时/倍速改原生弹出菜单（液态玻璃），不弹 sheet。
             timerMenu
             subtitleButton
+            transcriptButton
             speedMenu
             Button { activeSheet = .settings } label: {
                 VStack(spacing: 3) {
@@ -60,6 +63,7 @@ struct PlayerScreen: View {
     private var subtitleButton: some View {
         let enabled = pm?.subtitles.isEnabled ?? false
         return Button {
+            if !enabled { transcriptVisible = false }
             pm?.subtitles.setEnabled(!enabled)
         } label: {
             VStack(spacing: 3) {
@@ -118,6 +122,231 @@ struct PlayerScreen: View {
             .frame(maxWidth: 460)
             .glassCard(cornerRadius: 18)
             .padding(.horizontal, 16)
+        }
+    }
+
+
+    // MARK: - 文稿模式
+
+    private var currentChapter: Chapter? {
+        guard let pm, pm.currentChapters.indices.contains(pm.currentChapterIdx)
+        else { return nil }
+        return pm.currentChapters[pm.currentChapterIdx]
+    }
+
+    private var transcriptKey: String {
+        guard let pm, let album = pm.currentAlbum, let chapter = currentChapter
+        else { return "" }
+        return ChapterTranscriptManager.key(album: album, chapter: chapter)
+    }
+
+    /// 文稿开关：整章 AI 文稿（句级高亮跟随、点句跳转）。
+    /// 打开时关实时字幕（二选一）；已下载章打开即补生成。
+    private var transcriptButton: some View {
+        let hasDocument = currentChapter.flatMap { chapter in
+            pm?.currentAlbum.map {
+                ChapterTranscriptManager.shared.document(
+                    album: $0, chapter: chapter) != nil
+            }
+        } ?? false
+        let active = transcriptVisible || hasDocument
+        return Button {
+            transcriptVisible.toggle()
+            if transcriptVisible {
+                pm?.subtitles.setEnabled(false)
+                requestTranscriptIfDownloaded()
+            }
+        } label: {
+            VStack(spacing: 3) {
+                Image(systemName: active ? "doc.text.fill" : "doc.text")
+                    .font(.title2)
+                    .foregroundStyle(active ? Color.accentColor : Color.primary)
+                Text("文稿").font(.footnote)
+            }.frame(maxWidth: .infinity, minHeight: 48).contentShape(Rectangle())
+        }
+        .disabled(pm == nil || currentChapter == nil)
+        .accessibilityLabel(transcriptVisible ? "关闭文稿" : "打开文稿")
+        .accessibilityIdentifier("player_transcript")
+    }
+
+    private func requestTranscriptIfDownloaded() {
+        guard let pm, let album = pm.currentAlbum,
+              let chapter = currentChapter else { return }
+        // 打开时补：已下载章自动生成（未授权不弹窗，卡内给生成钮）。
+        ChapterTranscriptManager.shared.request(
+            album: album, chapter: chapter, position: pm.currentChapterIdx,
+            userInitiated: false)
+    }
+
+    private func refreshTranscriptVisibility() {
+        guard let pm, let album = pm.currentAlbum,
+              let chapter = currentChapter else { return }
+        let manager = ChapterTranscriptManager.shared
+        if manager.document(album: album, chapter: chapter) != nil {
+            transcriptVisible = true
+            return
+        }
+        switch manager.phase(album: album, chapter: chapter) {
+        case .generating:
+            transcriptVisible = true
+        case .idle, .needsPermission, .failed, .ready:
+            // 已下载但无文稿：打开播放页补生成并展示进度/权限提示。
+            if ChapterDownloadManager.localFileURL(
+                src: album.source, albumId: album.albumId,
+                chapterIdx: chapter.index) != nil {
+                transcriptVisible = true
+                requestTranscriptIfDownloaded()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var transcriptCard: some View {
+        if transcriptVisible, let pm, let album = pm.currentAlbum,
+           let chapter = currentChapter {
+            let manager = ChapterTranscriptManager.shared
+            let document = manager.document(album: album, chapter: chapter)
+            let phase = manager.phase(album: album, chapter: chapter)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("本文稿由AI生成")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if document != nil {
+                        Button("重新生成") {
+                            manager.regenerate(
+                                album: album, chapter: chapter,
+                                position: pm.currentChapterIdx)
+                        }
+                        .font(.caption)
+                        .accessibilityIdentifier("transcript_regenerate")
+                    }
+                }
+                if let document {
+                    transcriptSentences(document: document, pm: pm)
+                } else {
+                    transcriptPlaceholder(
+                        phase: phase, album: album, chapter: chapter, pm: pm)
+                }
+            }
+            .padding(12)
+            .frame(height: document == nil ? 128 : 232)
+            .frame(maxWidth: 460)
+            .glassCard(cornerRadius: 18)
+            .padding(.horizontal, 16)
+            .accessibilityIdentifier("transcript_card")
+        }
+    }
+
+    private func transcriptSentences(
+        document: TranscriptDocument, pm: PlaybackManager) -> some View {
+        let currentIndex = TranscriptLogic.sentenceIndex(
+            atMs: pm.currentPositionMs, sentences: document.sentences)
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(document.sentences.enumerated()),
+                            id: \.element.id) { index, sentence in
+                        Button {
+                            pm.seek(to: sentence.startMs)
+                        } label: {
+                            Text(sentence.text)
+                                .font(index == currentIndex
+                                      ? .body.bold() : .body)
+                                .foregroundStyle(index == currentIndex
+                                                 ? Color.primary
+                                                 : Color.secondary)
+                                .frame(maxWidth: .infinity,
+                                       alignment: .leading)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(
+                                    index == currentIndex
+                                        ? Color.accentColor.opacity(0.16)
+                                        : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 8))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .id(sentence.id)
+                        .accessibilityIdentifier(
+                            "transcript_sentence_\(sentence.id)")
+                    }
+                }
+            }
+            .onChange(of: currentIndex) { _, newIndex in
+                if let newIndex,
+                   document.sentences.indices.contains(newIndex) {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        proxy.scrollTo(document.sentences[newIndex].id,
+                                       anchor: .center)
+                    }
+                }
+            }
+            .onAppear {
+                if let currentIndex,
+                   document.sentences.indices.contains(currentIndex) {
+                    proxy.scrollTo(document.sentences[currentIndex].id,
+                                   anchor: .center)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func transcriptPlaceholder(
+        phase: ChapterTranscriptManager.Phase,
+        album: Album, chapter: Chapter, pm: PlaybackManager) -> some View {
+        let manager = ChapterTranscriptManager.shared
+        switch phase {
+        case .generating(let progress, let message):
+            VStack(alignment: .leading, spacing: 8) {
+                if let progress {
+                    ProgressView(value: progress)
+                } else {
+                    ProgressView()
+                }
+                Text(message)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Button("取消生成") {
+                    manager.cancel(album: album, chapter: chapter)
+                }
+                .font(.subheadline.bold())
+                .accessibilityIdentifier("transcript_cancel")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        case .failed(let message), .needsPermission:
+            VStack(alignment: .leading, spacing: 8) {
+                Text(phase == .needsPermission
+                     ? "生成文稿需要语音识别权限，点生成后允许即可"
+                     : message)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Button("生成文稿") {
+                    manager.request(
+                        album: album, chapter: chapter,
+                        position: pm.currentChapterIdx, userInitiated: true)
+                }
+                .font(.subheadline.bold())
+                .accessibilityIdentifier("transcript_generate")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        case .idle, .ready:
+            VStack(alignment: .leading, spacing: 8) {
+                Text("整章转成文稿，当前句高亮跟随，点哪句跳到哪听。在线章会先下载本章音频（播放中排队，不抢流量）。")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Button("生成文稿") {
+                    manager.request(
+                        album: album, chapter: chapter,
+                        position: pm.currentChapterIdx, userInitiated: true)
+                }
+                .font(.subheadline.bold())
+                .accessibilityIdentifier("transcript_generate")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -240,7 +469,8 @@ struct PlayerScreen: View {
                 VStack(spacing: 14) {
                     CoverImage(url: pm?.coverUrl,
                                size: Self.coverSize(availableHeight: geo.size.height
-                                                    - ((pm?.subtitles.isEnabled ?? false) ? 106 : 0)),
+                                                    - ((pm?.subtitles.isEnabled ?? false) ? 106 : 0)
+                                                    - (transcriptVisible ? 246 : 0)),
                                source: pm?.currentAlbum?.source, tint: $coverTint)
 
                     VStack(spacing: 4) {
@@ -253,6 +483,7 @@ struct PlayerScreen: View {
                     }
 
                     subtitleCard
+                    transcriptCard
 
                     // v2.0.0：封面缩至 3/4 后整体布局上移，进度条落在屏幕中间偏下
                     Spacer(minLength: 0)
@@ -407,6 +638,10 @@ struct PlayerScreen: View {
         .onAppear {
             // 详情页可能刚切换收藏；每次打开播放页都回读仓库同步爱心状态。
             Task { await refreshFavorite() }
+            refreshTranscriptVisibility()
+        }
+        .onChange(of: transcriptKey) { _, _ in
+            refreshTranscriptVisibility()
         }
     }
 
