@@ -12,6 +12,18 @@ enum AutoDownloadSettings {
         let stored = UserDefaults.standard.integer(forKey: countKey)
         return allowedCounts.contains(stored) ? stored : 5
     }
+
+    /// 自动下载队列范围：当前章之后 count 章（书尾截断），付费章不入队
+    /// 且不向后补位。纯函数供自动测试与 PlaybackManager 共用，口径不变。
+    static func queueItems(chapters: [Chapter], currentIndex: Int, count: Int)
+        -> [(chapter: Chapter, position: Int)] {
+        let start = currentIndex + 1
+        let end = min(start + count, chapters.count)
+        guard start < end else { return [] }
+        return (start..<end)
+            .filter { !chapters[$0].isPaid }
+            .map { (chapter: chapters[$0], position: $0) }
+    }
 }
 
 /// 橘听章节下载：文件存 App Documents/<书名>/第001集 标题.<ext>，
