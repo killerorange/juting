@@ -41,6 +41,7 @@ enum UITestSeed {
         defaults.set(12, forKey: "total_" + key)
         defaults.set(2, forKey: "new_" + key)
         defaults.set(false, forKey: AutoDownloadSettings.enabledKey)
+        defaults.set(false, forKey: "live_subtitles_enabled")
         defaults.set(5, forKey: AutoDownloadSettings.countKey)
 
         // 统计种子：累计 75 分钟，今天 45 分钟，单书排行可见。
@@ -76,6 +77,27 @@ enum UITestSeed {
             Chapter(chapterId: 990_100 + Int64($0), index: $0,
                     title: "第\($0)章 种子章节", durationSec: 600)
         }
+        // 文稿种子：第 3 章整章文稿，续听位置 152 秒落在第 3 句，
+        // UI 截图验文稿卡/当前句高亮，不绑真实识别。
+        let transcript = TranscriptDocument(
+            source: source, albumId: albumId, chapterIndex: 3,
+            chapterId: 990_103, chapterTitle: "第3章 种子章节",
+            engine: "analyzer", createdAt: 1_767_225_600_000,
+            durationMs: 600_000,
+            sentences: [
+                .init(id: 0, startMs: 0, endMs: 58_000,
+                      text: "本文稿由AI生成，这是种子文稿的第一句。"),
+                .init(id: 1, startMs: 60_000, endMs: 118_000,
+                      text: "第二句用来验证句子列表与时间戳排列。"),
+                .init(id: 2, startMs: 120_000, endMs: 178_000,
+                      text: "当前播放位置在这一句，应当高亮跟随。"),
+                .init(id: 3, startMs: 180_000, endMs: 238_000,
+                      text: "点按任意一句可以跳转到对应位置收听。"),
+                .init(id: 4, startMs: 240_000, endMs: 298_000,
+                      text: "文稿生成后缓存在本地，下次打开直接显示。"),
+            ])
+        try? TranscriptStore.shared.save(transcript)
+
         container.playbackManager.prepareQueue(
             album: album, chapters: chapters,
             start: .arrayPosition(2), startPosMs: 152_000, silentWrite: true)
