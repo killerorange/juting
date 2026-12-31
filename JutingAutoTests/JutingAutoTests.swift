@@ -389,4 +389,82 @@ final class JutingAutoTests: XCTestCase {
             [[0, 40_000]])
         XCTAssertTrue(TranscriptLogic.segmentRanges(durationMs: 0).isEmpty)
     }
+
+    // MARK: - v1.3.0 连播模式与本章小结
+
+    func testPlayModeChapterFinishedActions() {
+        // 顺序连播：非末章进下一章，末章停
+        XCTAssertEqual(PlaybackManager.chapterFinishedAction(
+            playMode: .sequence, currentIdx: 2, chapterCount: 10), .advance)
+        XCTAssertEqual(PlaybackManager.chapterFinishedAction(
+            playMode: .sequence, currentIdx: 9, chapterCount: 10), .stop)
+        // 单章循环：任何位置重播本章
+        XCTAssertEqual(PlaybackManager.chapterFinishedAction(
+            playMode: .repeatOne, currentIdx: 2, chapterCount: 10), .replayCurrent)
+        // 播完本章停：任何位置都停，不进下一章
+        XCTAssertEqual(PlaybackManager.chapterFinishedAction(
+            playMode: .stopAfterChapter, currentIdx: 2, chapterCount: 10), .stop)
+        XCTAssertEqual(PlaybackManager.chapterFinishedAction(
+            playMode: .stopAfterChapter, currentIdx: 0, chapterCount: 1), .stop)
+    }
+
+    func testSummaryHeardTextExcludesUnheardSentences() {
+        let sentences = [
+            TranscriptSentence(id: 0, startMs: 0, endMs: 10_000, text: "已经听到的第一句。"),
+            TranscriptSentence(id: 1, startMs: 10_000, endMs: 20_000, text: "已经听到的第二句。"),
+            TranscriptSentence(id: 2, startMs: 20_000, endMs: 30_000, text: "还没听到的剧透句。"),
+        ]
+        let text = ChapterSummaryStore.heardText(
+            sentences: sentences, positionMs: 15_000)
+        XCTAssertTrue(text.contains("第一句"))
+        XCTAssertTrue(text.contains("第二句"))
+        XCTAssertFalse(text.contains("剧透"), "小结只总结听到此处，不剧透")
+        // 位置在第一句之前：无已听文本
+        XCTAssertTrue(ChapterSummaryStore.heardText(
+            sentences: sentences, positionMs: -1).isEmpty)
+        // 超长截断保留最近内容
+        let long = ChapterSummaryStore.heardText(
+            sentences: sentences, positionMs: 30_000, maxChars: 5)
+        XCTAssertEqual(long.count, 5)
+    }
+
+    func testSummaryRequestConstructionAndCache() throws {
+        // 请求构造：地址拼 /chat/completions，密钥只进 Authorization 头，
+        // 正文含模型与已听文稿、不含密钥明文（不真联网）。
+        let request = try ChapterSummaryStore.makeChatRequest(
+            baseURL: "https://api.deepseek.com/", apiKey: "test-key",
+            model: "deepseek-chat", bookTitle: "测试书",
+            chapterTitle: "第1章", heardText: "已听内容")
+        XCTAssertEqual(request.url?.absoluteString,
+                       "https://api.deepseek.com/chat/completions")
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"),
+                       "Bearer test-key")
+        let body = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? ""
+        XCTAssertTrue(body.contains("deepseek-chat"))
+        XCTAssertTrue(body.contains("已听内容"))
+        XCTAssertFalse(body.contains("test-key"), "密钥不得进请求正文/日志")
+        // 测试连接请求：GET /models
+        let models = try ChapterSummaryStore.makeModelsRequest(
+            baseURL: "https://api.deepseek.com", apiKey: "test-key")
+        XCTAssertEqual(models.url?.absoluteString,
+                       "https://api.deepseek.com/models")
+        // 坏地址拒绝
+        XCTAssertThrowsError(try ChapterSummaryStore.makeChatRequest(
+            baseURL: "不是地址", apiKey: "k", model: "deepseek-chat",
+            bookTitle: "b", chapterTitle: "c", heardText: "t"))
+        // 未配置状态友好提示文案
+        XCTAssertTrue(ChapterSummaryStore.SummaryError.noKey
+            .errorDescription?.contains("AI 小结") ?? false)
+        // 缓存键往返：按章键存取，位置随缓存记录（进度推进可重新生成覆盖）
+        let key = "uitest|summary|\(UUID().uuidString)"
+        XCTAssertNil(ChapterSummaryStore.cached(key: key))
+        ChapterSummaryStore.save(.init(text: "小结一", positionMs: 60_000,
+                                       generatedAt: 1), key: key)
+        XCTAssertEqual(ChapterSummaryStore.cached(key: key)?.text, "小结一")
+        ChapterSummaryStore.save(.init(text: "小结二", positionMs: 180_000,
+                                       generatedAt: 2), key: key)
+        XCTAssertEqual(ChapterSummaryStore.cached(key: key)?.text, "小结二")
+        XCTAssertEqual(ChapterSummaryStore.cached(key: key)?.positionMs, 180_000)
+    }
 }
