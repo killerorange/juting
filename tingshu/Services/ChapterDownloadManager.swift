@@ -37,7 +37,7 @@ final class ChapterDownloadManager {
     private var activeTask: URLSessionDownloadTask?
     private var activeId: String?
     private var delegate: DownloadDelegate?
-    private lazy var session: URLSession = {
+    @ObservationIgnored private lazy var session: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 60
         config.timeoutIntervalForResource = 6 * 3600
@@ -266,16 +266,23 @@ final class ChapterDownloadManager {
     }
 }
 
-/// 继承域名白名单 delegate（fail-closed 不放宽），只补下载回调。
+/// 组合域名白名单 delegate（fail-closed 不放宽），只补下载回调。
 /// 回调按 taskIdentifier 查 record id——取消旧任务的迟到回调不会误伤新任务。
-private final class DownloadDelegate: PinningURLSessionDelegate, URLSessionDownloadDelegate {
+private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
     private weak var manager: ChapterDownloadManager?
+    private let pinning = PinningURLSessionDelegate()
     private let lock = NSLock()
     private var idByTask: [Int: String] = [:]
 
     init(manager: ChapterDownloadManager) {
         self.manager = manager
         super.init()
+    }
+
+    func urlSession(_ session: URLSession,
+                    didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        pinning.urlSession(session, didReceive: challenge, completionHandler: completionHandler)
     }
 
     func register(taskIdentifier: Int, id: String) {
