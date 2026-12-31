@@ -543,7 +543,12 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
     /// 该属性不再登记 observation，deinit 里清零也就不会触碰 registrar。
     /// 结算（`listeningTimeStore.addSession`）仍在清零**之前**完成，时长口径不变。
     @ObservationIgnored private var listenStartMs: Int64 = 0
-    private let listeningTimeStore = ListeningTimeStore()
+    /// 与界面共用同一实例（AppContainer 注入）：结算 bump revision，
+    /// 统计页/资料卡才能实时刷新；各持一份时落盘了界面也不知道。
+    private let listeningTimeStore: ListeningTimeStore
+    /// 播放中周期结算间隔：连续播放不再等暂停/切章才记账，
+    /// 统计分钟数最多滞后 15 秒，强杀最多丢 15 秒。
+    static let listeningSettleIntervalMs: Int64 = 15_000
     private let skipStore: SkipSettingsStore
     private var cancellables = Set<AnyCancellable>()
 
@@ -660,6 +665,12 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
     /// 并发访问，统一经 mirrorLock。
     private var mirrorCandidates: [String] = []
     private var mirrorAttempts = 0
+    /// 本轮装载是否已对「请求被取消（-999）」自动重试过一次（防循环）。
+    /// 真机形态：每本书第一章（唯一未预缓存、须在线取流的章）起播即
+    /// -11800/-999，后续章命中预缓存本地文件正常——起播期与预取整章
+    /// 下载抢带宽/连接时 AVPlayer 请求被取消。用户手动重试/切章开启
+    /// 新一轮装载时重置。
+    private var cancelledRetryUsed = false
     private let mirrorLock = NSLock()
     /// build 48 · 需求 4：watchdog 慢速延长观察的采样基线与延长轮次——
     /// 到点采样 totalForwardedBytes，增量 ≥ streamProgressFloorBytes 视为
@@ -1043,9 +1054,11 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         UserDefaults.standard.set(mode.rawValue, forKey: Self.playModeKey)
     }
 
-    init(playbackRepository: PlaybackRepository? = nil, skipStore: SkipSettingsStore = SkipSettingsStore()) {
+    init(playbackRepository: PlaybackRepository? = nil, skipStore: SkipSettingsStore = SkipSettingsStore(),
+         listeningTimeStore: ListeningTimeStore = ListeningTimeStore()) {
         self.playbackRepository = playbackRepository
         self.skipStore = skipStore
+        self.listeningTimeStore = listeningTimeStore
         // build 33 · P0-2：代理流 session 构造器装配（配置与 build 32 完全一致：
         // Referer/UA/Origin 头 + 30s 请求超时 / 6h 资源超时；delegate 为
         // ProxyStreamSessionDelegate——证书固定转发 + dataTask 按块转发）
@@ -1112,6 +1125,15 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
                 }
             }
             .store(in: &cancellables)
+        // 收听时长：退后台/失活/终止前结算未落盘部分，后台续播继续记账。
+        for name in [UIApplication.willResignActiveNotification,
+                     UIApplication.didEnterBackgroundNotification,
+                     UIApplication.willTerminateNotification] {
+            NotificationCenter.default.publisher(for: name)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.settleListeningForLifecycle() }
+                .store(in: &cancellables)
+        }
     }
 
     private func setupAudioSession() {
@@ -1187,6 +1209,7 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
             self.updateNowPlaying()
             self.checkOutroSkip()
             self.recordHistory() // Bug 2：进度节流落库（~5s 一次）
+            self.settleListeningPeriodically() // 收听时长 15s 周期结算，统计实时涨
         }
     }
 
@@ -1287,6 +1310,8 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
     /// 下次打开会定位到本次装载点而非上次收听点。故定位装载走 silent。
     func prepareQueue(album: Album, chapters: [Chapter], start: ChapterStart,
                       startPosMs: Int64 = 0, silentWrite: Bool = false) {
+        // 切书前先按旧书结算未落盘时长，避免丢账或记到新书头上。
+        settleListeningSession()
         lastPause = nil
         currentAlbum = album
         let saved = UserDefaults.standard.float(forKey: "speed_" + album.listeningKey)
@@ -1404,7 +1429,13 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         if !keepMirrorChain || chapterStartupStartedAtMs == nil {
             chapterStartupStartedAtMs = startupClockMsProvider()
         }
+        // 新章起播期先停掉上一轮预取整章下载，避免与当前章在线取流抢
+        // 带宽/连接（第一章未预缓存时最易被取消 -999）；当前章就绪后
+        // 再延迟恢复预取（见 statusObserver readyToPlay）。
+        prefetchTask?.cancel()
+        prefetchTask = nil
         if !keepMirrorChain {
+            cancelledRetryUsed = false
             mirrorLock.lock()
             mirrorCandidates = []
             mirrorAttempts = 0
@@ -1434,7 +1465,9 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
                 let items = (start..<end)
                     .filter { !currentChapters[$0].isPaid }
                     .map { (chapter: currentChapters[$0], position: $0) }
+                // 延迟入队，避免与当前章起播在线取流抢带宽（第一章 -999 形态）。
                 Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 8_000_000_000)
                     ChapterDownloadManager.shared.enqueueBatch(album: album, chapters: items)
                 }
             }
@@ -1512,6 +1545,8 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
                 // build 27（倍速加固）：条目替换后 AVFoundation 将 rate 归零——
                 // 新条目就绪时按当前 speed 与播放态重放（暂停态不起播）。
                 self?.applyRate()
+                // 当前章已就绪，延迟预取后续章（整章下载），不再与起播抢资源。
+                self?.scheduleNextChapterPrefetch(delaySeconds: 8)
             } else if item.status == .failed {
                 // v2.1.7 · 付费章节优先：loader catch 已识别 PaidError 并置人话提示，
                 // 此处直接消费专用槽返回，不让 AVPlayer 的 -11800 诊断（含通用
@@ -1562,6 +1597,22 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
                 // 与镜像重试同口径）。
                 if item === self?.player.currentItem {
                     self?.handleChapterLoadFailure(ownerKey: uri, statusCode: nil, sourceHost: nil)
+                }
+                // 请求被取消（-999）自愈一次：清解析缓存现解析重装载，
+                // 不直接终局报错。每轮用户装载只自愈一次，防循环。
+                if let error = item.error, item === self?.player.currentItem,
+                   Self.isCancelledPlaybackError(error),
+                   self?.cancelledRetryUsed == false {
+                    self?.cancelledRetryUsed = true
+                    self?.recordLoaderMeta("请求被取消（-999）→ 自动重试一次（现解析直链）")
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.isCurrentPlaybackLoad(loadGeneration) else { return }
+                        self.loadCurrentChapter(startPosMs: self.launchStartPosMs,
+                                                autoPlay: self.playbackRequested,
+                                                keepMirrorChain: true,
+                                                silentWrite: self.historyWriteSuppressed)
+                    }
+                    return
                 }
                 var networkMirrorNote: String? = nil
                 // build 53 · A3（复检：条件④用例全是文本扫描、非行为级）：
@@ -1654,14 +1705,18 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
             // build 27：isPlaying 先置位，applyRate 内 guard 通过（条目尚在加载时
             // 由 statusObserver readyToPlay 再重放一次，双保险）
             applyRate()
+            // 重装载/重试/镜像重建前先结算未落盘时长，起点不得直接覆盖丢账。
+            settleListeningSession()
             listenStartMs = Int64(Date().timeIntervalSince1970 * 1000)
         }
         updateNowPlaying()
         // Bug 2：起播/切章立即落一次历史（记录新章节起点；build 25：含片头跳过后的位置）
         // build 54：静默定位装载不写（silentWrite），避免把 updatedAt 顶成「现在」
         if !silentWrite { recordHistory(force: true, positionMs: startMs) }
-        // 增强 5.3：预取下一章直链（提前解析 + AVFoundation 预热），切章零等待
-        scheduleNextChapterPrefetch()
+        // 预取后续章整章下载不在装载期启动：当前章（尤其每本书第一章，
+        // 唯一未预缓存、须在线取流）起播与 5 章整文件下载并发会抢带宽/
+        // 连接，真机表现为起播即 -11800/-999。改到当前章 readyToPlay 后
+        // 延迟启动（见 statusObserver），切章零等待收益保留。
         // build 45 · CI 第一轮（反馈 2b）：取流看门狗——20s 未就绪且未报错，
         // 视为取流挂起（缓冲态 AVFoundation 不主动 .failed），按失败透传：
         // 「取流超时」+ [诊断] loader 层原文 + 取证指引（H 判定窗口 30s 内必达）。
@@ -2226,6 +2281,18 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
     ///   NSURLErrorDomain 形态出现在 item.error——本函数只认
     ///   NSURLErrorDomain，非该 domain（含 AVFoundation 黑盒错误）一律
     ///   不重试，即「4xx/5xx 不盲换镜像」的结构性保证。
+    /// 是否「请求被取消」形态：AVFoundation -11800 包 NSOSStatus -999，
+    /// 或 NSURLError -999。仅当前条目失败时自愈重试一次（调用点守卫
+    /// item === currentItem + 每轮一次），切章拆旧条目的迟到取消不触发。
+    static func isCancelledPlaybackError(_ error: Error) -> Bool {
+        var current: NSError? = error as NSError
+        while let ns = current {
+            if ns.code == -999 { return true }
+            current = ns.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
+    }
+
     static func isMirrorRetryableNetworkError(_ error: Error) -> Bool {
         let ns = error as NSError
         guard ns.domain == NSURLErrorDomain else { return false }
@@ -2383,7 +2450,11 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         isPlaying = true
         // build 27：先置播放态再 applyRate（guard isPlaying 语义要求）
         applyRate()
-        listenStartMs = Int64(Date().timeIntervalSince1970 * 1000)
+        // 重复 play（锁屏/中断恢复）不得覆盖未结算起点丢时长；
+        // 暂停后起点已清零，正常起播照常置位。
+        if listenStartMs == 0 {
+            listenStartMs = Int64(Date().timeIntervalSince1970 * 1000)
+        }
     }
 
     func pause() {
@@ -2414,6 +2485,30 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
                                           bookTitle: currentAlbum?.title)
         }
         listenStartMs = 0
+    }
+
+    /// 播放中周期结算：满 15 秒把已听时长落盘并把起点推进到现在，
+    /// 播放不中断。此前只在暂停/切章/播完结算，连续听几分钟
+    /// 统计纹丝不动（用户实测周统计停在 4 分钟）。
+    /// 归属当前书；跨天/跨小时误差由整段会话缩到至多 15 秒。
+    func settleListeningPeriodically(nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
+        guard isPlaying, listenStartMs > 0 else { return }
+        let elapsed = nowMs - listenStartMs
+        guard elapsed >= Self.listeningSettleIntervalMs else { return }
+        listeningTimeStore.addSession(elapsed,
+                                      bookKey: currentAlbum?.listeningKey,
+                                      bookTitle: currentAlbum?.title)
+        listenStartMs = nowMs
+    }
+
+    /// 退后台/失活/终止前先结算；仍在后台播放则起点推进到现在继续记账，
+    /// 周期结算在后台照常跑。强杀不发通知时最多丢一个周期（15 秒）。
+    private func settleListeningForLifecycle() {
+        let wasPlaying = isPlaying && listenStartMs > 0
+        settleListeningSession()
+        if wasPlaying {
+            listenStartMs = Int64(Date().timeIntervalSince1970 * 1000)
+        }
     }
 
     func togglePlayPause() {
@@ -3042,7 +3137,7 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         _ = await ChapterAudioCache.shared.prefetch(key: key, request: request, session: proxySession)
     }
 
-    private func scheduleNextChapterPrefetch() {
+    private func scheduleNextChapterPrefetch(delaySeconds: Double = 0) {
         prefetchTask?.cancel()
         // v2.4.2：弱网自适应——按当前镜像重试次数收缩预取窗口。
         let ahead = Self.prefetchAheadCount(
@@ -3054,7 +3149,10 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
                                              aheadCount: ahead) else { return }
         let snapshot = currentChapters
         prefetchTask = Task { [weak self] in
-            guard let self else { return }
+            if delaySeconds > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+            }
+            guard let self, !Task.isCancelled else { return }
             for idx in range {
                 guard !Task.isCancelled else { return }
                 let next = snapshot[idx]

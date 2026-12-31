@@ -439,7 +439,10 @@ private struct DataCardContent: View {
     }
 
     /// 收听时长自适应：不足 1 小时显示分钟，满 1 小时显示小时（一位小数）。
-    private var durationMinutes: Int { Int((store?.totalMs ?? 0) / 60_000) }
+    private var durationMinutes: Int {
+        _ = store?.revision // 播放中周期结算后资料卡实时刷新
+        return Int((store?.totalMs ?? 0) / 60_000)
+    }
     private var durationValue: String {
         let m = durationMinutes
         if m < 60 { return "\(m)" }

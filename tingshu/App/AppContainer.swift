@@ -52,7 +52,9 @@ final class AppContainer {
             biliSearchApi: biliSearchApi)
         // P0-1：PlaybackManager 通过 AVAssetResourceLoaderDelegate 接管
         // tingyou-chapter:// 占位 URI，播放时实时向 PlaybackRepository 解析真实直链。
-        playbackManager = PlaybackManager(playbackRepository: sourceRouter.playbackRepository)
+        listeningTimeStore = ListeningTimeStore()
+        playbackManager = PlaybackManager(playbackRepository: sourceRouter.playbackRepository,
+                                          listeningTimeStore: listeningTimeStore)
         ChapterDownloadManager.shared.configure(repository: sourceRouter.playbackRepository)
         playbackManager.queueHistory = { book in
             let src = book.source
@@ -74,7 +76,6 @@ final class AppContainer {
         themeStore = ThemeStore()
         appIconStore = AppIconStore()
         appIconStore.restore()
-        listeningTimeStore = ListeningTimeStore()
         skipSettingsStore = SkipSettingsStore()
         sourceEnabledStore = SourceEnabledStore()
         shelfLayoutStore = ShelfLayoutStore()

@@ -89,10 +89,25 @@ struct ChapterListSheet: View {
         ChapterRanges.bounds(total: chapters.count, group: group)
     }
 
+    /// 行滚动锚：用 chapterId 而非整数下标，避免与分组胶囊等整数 id 撞名，
+    /// 也与详情页目录的定位锚口径一致。
+    private func rowID(_ i: Int) -> Int64 { chapters[i].chapterId }
+
     private func locate(_ proxy: ScrollViewProxy) {
         guard chapters.indices.contains(currentIdx) else { return }
         selectedGroup = currentGroup
-        DispatchQueue.main.async { proxy.scrollTo(currentIdx, anchor: .center) }
+        let target = rowID(currentIdx)
+        // 分组切换会整批换掉列表数据，同帧 scrollTo 时目标行还没生成，
+        // SwiftUI 会静默无操作（真机表现为点「定位」没反应）。
+        // 等列表重建后再滚，并补滚一次兜底懒加载行未物化。
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            withAnimation(.easeInOut(duration: 0.3)) {
+                proxy.scrollTo(target, anchor: .center)
+            }
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            proxy.scrollTo(target, anchor: .center)
+        }
     }
 
     var body: some View {
@@ -102,11 +117,21 @@ struct ChapterListSheet: View {
                     if ChapterRanges.enabled(chapters.count) {
                         ChapterRangeBar(total: chapters.count, selected: group) { n in
                             selectedGroup = n
-                            DispatchQueue.main.async { proxy.scrollTo(n * ChapterRanges.size, anchor: .top) }
+                            let first = ChapterRanges.bounds(total: chapters.count, group: n).lowerBound
+                            guard chapters.indices.contains(first) else { return }
+                            let target = rowID(first)
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 80_000_000)
+                                proxy.scrollTo(target, anchor: .top)
+                            }
                         }
                         .padding(.horizontal, 16)
                     }
-                    List(indices, id: \.self) { i in
+                    // 不用 List：分组切换整批换数据时，List 对未物化行的
+                    // scrollTo 静默失效；ScrollView+LazyVStack 定位可靠。
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                    ForEach(Array(indices), id: \.self) { i in
                         let isCurrent = i == currentIdx
                         let isListened = completed.contains(chapters[i].chapterId)
                         Button {
@@ -138,14 +163,19 @@ struct ChapterListSheet: View {
                                         .accessibilityIdentifier("player_chapter_done_\(chapters[i].index)")
                                 }
                             }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 10)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.pressable)
-                        .listRowBackground(
-                            Color.clear
-                        )
-                        .id(i)
+                        .padding(.horizontal, 20)
+                        .background(isCurrent ? Color.accentColor.opacity(0.12) : Color.clear)
+                        .overlay(alignment: .bottom) {
+                            Divider().padding(.leading, 20)
+                        }
+                        .id(rowID(i))
+                    }
+                        }
                     }
                 }
                 .toolbar {

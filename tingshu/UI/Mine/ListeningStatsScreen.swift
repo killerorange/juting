@@ -248,6 +248,7 @@ struct ListeningTrendScreen: View {
 
     private var currentBars: [Bar] {
         _ = refreshTick
+        _ = store?.revision // 播放中 15s 周期结算后本页实时刷新
         let daily = store?.dailyMs ?? [:]
         let base = periodBaseDate
         switch period {
@@ -362,6 +363,7 @@ struct ListeningTrendScreen: View {
 
     private var ranking: [BookStat] {
         _ = refreshTick
+        _ = store?.revision
         let bookMs = store?.bookMs ?? [:]
         let bookDaily = store?.bookDailyMs ?? [:]
         let titles = store?.bookTitles ?? [:]

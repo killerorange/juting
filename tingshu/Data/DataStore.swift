@@ -73,7 +73,13 @@ final class ThemeStore {
     }
 }
 
+/// 收听时长唯一数据源：播放器周期结算写入，统计页/资料卡读 revision 刷新。
+/// 必须共用同一实例（AppContainer 注入 PlaybackManager），
+/// 否则写入方 bump 的 revision 界面读不到，统计停在旧值。
+@Observable
 final class ListeningTimeStore {
+    /// 每次结算/删统计后 +1；界面读它登记观察，15 秒一结算只重绘统计相关视图。
+    private(set) var revision = 0
     private let kTotal = "listening_total_ms"
     private let kToday = "listening_today_ms"
     private let kDay = "listening_day"
@@ -92,7 +98,7 @@ final class ListeningTimeStore {
     /// 橘听收听统计照橘读：按书按天时长（listeningKey|yyyy-MM-dd → 毫秒），
     /// 算单书排行「本期时长」；从本版起记，此前只有按书累计。
     private let kBookDaily = "listening_book_daily_ms"
-    private let defaults: UserDefaults
+    @ObservationIgnored private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) { self.defaults = defaults }
 
@@ -199,6 +205,7 @@ final class ListeningTimeStore {
                 defaults.set(titles, forKey: kBookTitle)
             }
         }
+        revision += 1 // 统计页/资料卡靠 revision 实时刷新，不等重进页面
     }
 
     static func hourKey(_ date: Date = Date()) -> String {
@@ -261,6 +268,7 @@ final class ListeningTimeStore {
         var bookDaily = defaults.dictionary(forKey: kBookDaily) as? [String: NSNumber] ?? [:]
         bookDaily = bookDaily.filter { !$0.key.hasPrefix("\(key)|") }
         defaults.set(bookDaily, forKey: kBookDaily)
+        revision += 1
     }
 
     /// 橘听资料卡：累计收听天数（按天记录中时长 > 0 的天数）。
