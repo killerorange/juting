@@ -63,7 +63,7 @@ struct SleepTimerSheet: View {
         }
         .checkmark(selected)
         .buttonStyle(.pressable)
-        .listRowBackground(Group { if selected { Color.accentColor.opacity(0.12) } })
+        .listRowBackground(Color.clear)
     }
 
     private var scheduledSection: some View {
@@ -112,7 +112,7 @@ struct SleepTimerSheet: View {
         }
         .checkmark(selected)
         .buttonStyle(.pressable)
-        .listRowBackground(Group { if selected { Color.accentColor.opacity(0.12) } })
+        .listRowBackground(Color.clear)
     }
 }
 
