@@ -444,6 +444,8 @@ final class JutingAutoTests: XCTestCase {
         XCTAssertTrue(body.contains("deepseek-chat"))
         XCTAssertTrue(body.contains("已听内容"))
         XCTAssertFalse(body.contains("test-key"), "密钥不得进请求正文/日志")
+        XCTAssertTrue(body.contains("未提及"), "提示词须含无依据写未提及")
+        XCTAssertTrue(body.contains("原文短引"), "提示词须含结论附原文短引")
         // 测试连接请求：GET /models
         let models = try ChapterSummaryStore.makeModelsRequest(
             baseURL: "https://api.deepseek.com", apiKey: "test-key")
