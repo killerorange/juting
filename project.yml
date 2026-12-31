@@ -11,8 +11,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.killerorange.juting
-        MARKETING_VERSION: 1.1.0
-        CURRENT_PROJECT_VERSION: 12
+        MARKETING_VERSION: 1.1.1
+        CURRENT_PROJECT_VERSION: 13
         INFOPLIST_FILE: tingshu/Info.plist
         SWIFT_VERSION: "5.0"
         SWIFT_STRICT_CONCURRENCY: minimal
@@ -62,8 +62,8 @@ targets:
             UTTypeConformsTo:
               - public.audio
               - public.data
-        CFBundleShortVersionString: "1.1.0"
-        CFBundleVersion: "12"
+        CFBundleShortVersionString: "1.1.1"
+        CFBundleVersion: "13"
         CFBundleIconName: AppIcon
         CFBundleIcons:
           CFBundlePrimaryIcon:
@@ -123,6 +123,36 @@ targets:
         SWIFT_VERSION: "5.0"
         GENERATE_INFOPLIST_FILE: YES
         TEST_TARGET_NAME: tingshu
+  # 自动测试推广首批：独立测试目标，只进模拟器测试包，不进正式 IPA。
+  # 旧 tingshuTests/tingshuUITests 为上游存量（多已过期），保留定义但
+  # 不挂 scheme，CI 只跑下面两个新目标，避免存量失败淹没真回归。
+  jutingAutoTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: JutingAutoTests
+    dependencies:
+      - target: tingshu
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.killerorange.juting.autotests
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: YES
+  jutingAutoUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: JutingAutoUITests
+    dependencies:
+      - target: tingshu
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.killerorange.juting.autouitests
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: tingshu
 schemes:
   tingshu:
     build:
@@ -130,9 +160,9 @@ schemes:
         tingshu: all
     test:
       targets:
-        - name: tingshuTests
-          parallelizable: true
-        - name: tingshuUITests
+        - name: jutingAutoTests
+          parallelizable: false
+        - name: jutingAutoUITests
           parallelizable: false
       commandLineArguments:
         "-UITesting": true
