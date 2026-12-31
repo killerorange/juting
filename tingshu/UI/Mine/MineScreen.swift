@@ -148,7 +148,7 @@ struct ThemePickerScreen: View {
         } label: {
             HStack {
                 Text(title)
-                    .foregroundStyle(selected ? Color.accentColor : Color.primary)
+                    .foregroundStyle(Color.primary)
                 Spacer()
                 if selected {
                     Image(systemName: "checkmark")
@@ -158,9 +158,7 @@ struct ThemePickerScreen: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.pressable)
-        .listRowBackground(
-            Group { if selected { Color.accentColor.opacity(0.12) } }
-        )
+        .listRowBackground(Color.clear)
     }
 }
 
