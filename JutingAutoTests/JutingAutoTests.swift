@@ -311,4 +311,81 @@ final class JutingAutoTests: XCTestCase {
         XCTAssertEqual(cached.count, ShelfUpdates.maxNewChapters,
                        "单次自动缓存最多 5 章，不因爆更整本下载")
     }
+    // MARK: - 文稿：缓存 / 句定位 / 切句 / 分段
+
+    func testTranscriptStoreRoundTripAndDelete() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("juting-transcript-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = TranscriptStore(directory: dir)
+        let doc = TranscriptDocument(
+            source: "uitest", albumId: 990_401, chapterIndex: 3,
+            chapterId: 40103, chapterTitle: "第3章", engine: "analyzer",
+            createdAt: 1, durationMs: 600_000,
+            sentences: [
+                .init(id: 0, startMs: 0, endMs: 10_000, text: "第一句。"),
+                .init(id: 1, startMs: 10_000, endMs: 20_000, text: "第二句。"),
+            ])
+        try store.save(doc)
+        XCTAssertEqual(store.load(key: doc.key), doc, "文稿缓存应完整往返")
+        XCTAssertNil(store.load(key: "uitest|990401|4"),
+                     "不同章不得串文稿")
+        // 源名带路径字符时文件名必须安全化，不越界写文件。
+        let evil = store.fileURL(forKey: "../evil|1|2")
+        XCTAssertEqual(evil.deletingLastPathComponent(), dir)
+        store.delete(key: doc.key)
+        XCTAssertNil(store.load(key: doc.key), "删下载连带删文稿后不得残留")
+    }
+
+    func testTranscriptSentenceIndexBoundariesAndGaps() {
+        let sentences = [
+            TranscriptSentence(id: 0, startMs: 5_000, endMs: 10_000, text: "一"),
+            TranscriptSentence(id: 1, startMs: 20_000, endMs: 30_000, text: "二"),
+            TranscriptSentence(id: 2, startMs: 40_000, endMs: 50_000, text: "三"),
+        ]
+        XCTAssertNil(TranscriptLogic.sentenceIndex(atMs: 0, sentences: sentences),
+                     "首句之前不高亮")
+        XCTAssertEqual(TranscriptLogic.sentenceIndex(atMs: 5_000, sentences: sentences), 0)
+        XCTAssertEqual(TranscriptLogic.sentenceIndex(atMs: 15_000, sentences: sentences), 0,
+                       "句间停顿保持上一句高亮")
+        XCTAssertEqual(TranscriptLogic.sentenceIndex(atMs: 20_000, sentences: sentences), 1)
+        XCTAssertEqual(TranscriptLogic.sentenceIndex(atMs: 999_000, sentences: sentences), 2,
+                       "超过末句停在末句")
+        XCTAssertNil(TranscriptLogic.sentenceIndex(atMs: 10_000, sentences: []))
+    }
+
+    func testTranscriptBuildSentencesPunctuationAndLongSplit() {
+        let pieces = [
+            TimedTranscriptText(text: "行医人为首，治病救人。", startMs: 0, endMs: 10_000),
+            TimedTranscriptText(text: "为官德在先，公而忘私！", startMs: 10_000, endMs: 20_000),
+            // 无标点长段：按最大字数兜底切分，时间单调。
+            TimedTranscriptText(
+                text: String(repeating: "长", count: 150),
+                startMs: 20_000, endMs: 80_000),
+        ]
+        let sentences = TranscriptLogic.buildSentences(from: pieces)
+        XCTAssertEqual(sentences[0].text, "行医人为首，治病救人。")
+        XCTAssertEqual(sentences[1].text, "为官德在先，公而忘私！")
+        XCTAssertGreaterThanOrEqual(sentences.count, 4, "无标点长段必须兜底切分")
+        for sentence in sentences {
+            XCTAssertLessThanOrEqual(sentence.text.count, 70)
+            XCTAssertGreaterThan(sentence.endMs, sentence.startMs)
+        }
+        XCTAssertEqual(sentences.map(\.startMs),
+                       sentences.map(\.startMs).sorted(), "句时间必须单调")
+        XCTAssertEqual(sentences.map(\.id), Array(0..<sentences.count))
+    }
+
+    func testTranscriptSegmentRangesForSFSpeechFallback() {
+        XCTAssertEqual(
+            TranscriptLogic.segmentRanges(durationMs: 130_000)
+                .map { [$0.startMs, $0.endMs] },
+            [[0, 50_000], [50_000, 100_000], [100_000, 130_000]],
+            "降级分段每段不超过 50 秒，末段截断")
+        XCTAssertEqual(
+            TranscriptLogic.segmentRanges(durationMs: 40_000)
+                .map { [$0.startMs, $0.endMs] },
+            [[0, 40_000]])
+        XCTAssertTrue(TranscriptLogic.segmentRanges(durationMs: 0).isEmpty)
+    }
 }
