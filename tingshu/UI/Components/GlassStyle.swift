@@ -56,3 +56,20 @@ extension View {
         }
     }
 }
+
+
+/// 内嵌分段页标题：embedded 时不设标题（父页大标题统一），否则照旧大标题。
+struct EmbeddedTitleModifier: ViewModifier {
+    let embedded: Bool
+    let title: String
+    var large = true
+    func body(content: Content) -> some View {
+        if embedded {
+            content
+        } else {
+            content
+                .navigationTitle(title)
+                .tabTitleDisplayMode(large: large)
+        }
+    }
+}
