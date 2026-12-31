@@ -3,7 +3,7 @@ targets:
   tingshu:
     type: application
     platform: iOS
-    deploymentTarget: "17.0"
+    deploymentTarget: "18.0"
     sources:
       - path: tingshu
     resources:
@@ -56,7 +56,7 @@ targets:
   tingshuTests:
     type: bundle.unit-test
     platform: iOS
-    deploymentTarget: "17.0"
+    deploymentTarget: "18.0"
     sources:
       - path: tingshuTests
     dependencies:
@@ -73,7 +73,7 @@ targets:
   tingshuUITests:
     type: bundle.ui-testing
     platform: iOS
-    deploymentTarget: "17.0"
+    deploymentTarget: "18.0"
     sources:
       - path: tingshuUITests
     dependencies:
@@ -99,5 +99,5 @@ schemes:
         "-UITesting": true
 settings:
   base:
-    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "18.0"
     TARGETED_DEVICE_FAMILY: "1,2"
