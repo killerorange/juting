@@ -317,22 +317,13 @@ struct PlayerScreen: View {
                 .accessibilityIdentifier("transcript_cancel")
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-        case .failed(let message), .needsPermission:
-            VStack(alignment: .leading, spacing: 8) {
-                Text(phase == .needsPermission
-                     ? "生成文稿需要语音识别权限，点生成后允许即可"
-                     : message)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                Button("生成文稿") {
-                    manager.request(
-                        album: album, chapter: chapter,
-                        position: pm.currentChapterIdx, userInitiated: true)
-                }
-                .font(.subheadline.bold())
-                .accessibilityIdentifier("transcript_generate")
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+        case .failed(let message):
+            transcriptGeneratePrompt(message: message, album: album,
+                                     chapter: chapter, pm: pm)
+        case .needsPermission:
+            transcriptGeneratePrompt(
+                message: "生成文稿需要语音识别权限，点生成后允许即可",
+                album: album, chapter: chapter, pm: pm)
         case .idle, .ready:
             VStack(alignment: .leading, spacing: 8) {
                 Text("整章转成文稿，当前句高亮跟随，点哪句跳到哪听。在线章会先下载本章音频（播放中排队，不抢流量）。")
@@ -348,6 +339,24 @@ struct PlayerScreen: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    private func transcriptGeneratePrompt(
+        message: String, album: Album, chapter: Chapter,
+        pm: PlaybackManager) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(message)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            Button("生成文稿") {
+                ChapterTranscriptManager.shared.request(
+                    album: album, chapter: chapter,
+                    position: pm.currentChapterIdx, userInitiated: true)
+            }
+            .font(.subheadline.bold())
+            .accessibilityIdentifier("transcript_generate")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: - 定时 / 倍速弹出菜单
