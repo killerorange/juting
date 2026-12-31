@@ -26,7 +26,7 @@ struct SpeedSheet: View {
                     } label: {
                         HStack {
                             Text("\(ListeningLibrary.rate(s))")
-                                .foregroundStyle(selected ? Color.accentColor : .primary)
+                                .foregroundStyle(Color.primary)
                             Spacer()
                             if selected {
                                 Image(systemName: "checkmark")
@@ -38,7 +38,7 @@ struct SpeedSheet: View {
                     // 增强 4：按压反馈 + 选中高亮底色
                     .buttonStyle(.pressable)
                     .listRowBackground(
-                        Group { if selected { Color.accentColor.opacity(0.12) } }
+                        Color.clear
                     )
                 }
             }
@@ -117,7 +117,7 @@ struct ChapterListSheet: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("\(i + 1). \(chapters[i].title)")
                                         .font(.body)
-                                        .foregroundStyle(isCurrent ? Color.accentColor : .primary)
+                                        .foregroundStyle(Color.primary)
                                     if let dur = chapters[i].durationSec {
                                         Text(Self.formatDuration(dur))
                                             .font(.caption2)
@@ -143,7 +143,7 @@ struct ChapterListSheet: View {
                         }
                         .buttonStyle(.pressable)
                         .listRowBackground(
-                            Group { if isCurrent { Color.accentColor.opacity(0.12) } }
+                            Color.clear
                         )
                         .id(i)
                     }
