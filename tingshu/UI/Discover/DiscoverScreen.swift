@@ -60,7 +60,7 @@ struct DiscoverScreen: View {
     /// build 21 · 反馈 5（Bug C）：逐源容错搜索——失败源收集并如实提示，不拖垮整体
     @State private var failedSources: [String] = []
     /// v2.5.0 · 发现页四色胶囊：音源蓝，分段依次为青/紫/橙（超出循环）。
-    private static let capsuleColors: [Color] = [.orange] // 橘听：单一橙色强调
+    private static let capsuleColors: [Color] = [.primary] // 苹果原生风格：中性灰底黑字
     private func capsuleColor(at index: Int) -> Color {
         Self.capsuleColors[index % Self.capsuleColors.count]
     }
@@ -432,7 +432,7 @@ struct DiscoverScreen: View {
 
     private func selectionBackground(_ selected: Bool) -> some View {
         RoundedRectangle(cornerRadius: 12)
-            .fill(selected ? Color.accentColor.opacity(0.09) : Color.clear)
+            .fill(selected ? Color.primary.opacity(0.06) : Color.clear)
             .padding(.horizontal, 8)
     }
 
@@ -498,13 +498,13 @@ struct DiscoverScreen: View {
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(Color.orange.opacity(0.12))
+                        .background(Color.primary.opacity(0.08))
                         .clipShape(Capsule())
                         .overlay(
                             Capsule()
-                                .stroke(Color.orange.opacity(selectedCategoryId == "hot" ? 0.5 : 0.3), lineWidth: 0.5)
+                                .stroke(Color.primary.opacity(selectedCategoryId == "hot" ? 0.25 : 0.12), lineWidth: 0.5)
                         )
-                        .foregroundStyle(Color.orange)
+                        .foregroundStyle(Color.primary)
                     }
                     .fixedSize()
                     // v2.5.6：分类胶囊单级扁平 10 个详细类（去掉原嵌套 Menu 的三级结构），
@@ -536,13 +536,13 @@ struct DiscoverScreen: View {
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(Color.orange.opacity(0.12))
+                        .background(Color.primary.opacity(0.08))
                         .clipShape(Capsule())
                         .overlay(
                             Capsule()
-                                .stroke(Color.orange.opacity(selectedCategoryId != "hot" ? 0.5 : 0.3), lineWidth: 0.5)
+                                .stroke(Color.primary.opacity(selectedCategoryId != "hot" ? 0.25 : 0.12), lineWidth: 0.5)
                         )
-                        .foregroundStyle(Color.orange)
+                        .foregroundStyle(Color.primary)
                     }
                     .fixedSize()
                 } else {
@@ -622,7 +622,7 @@ struct DiscoverScreen: View {
                         // build 24（存量 P2）：加载更多失败的轻量反馈——不弹窗打断，
                         // 列表尾部一行提示 + 重试入口（成功后回到自动加载态）
                         HStack(spacing: 8) {
-                            Text("加载更多失败").font(.caption).foregroundStyle(.orange)
+                            Text("加载更多失败").font(.caption).foregroundStyle(.secondary)
                             Button("重试") { Task { await viewModel.loadMore() } }
                                 .font(.caption)
                         }
