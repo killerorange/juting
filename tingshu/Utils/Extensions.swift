@@ -28,6 +28,6 @@ struct PressableButtonStyle: ButtonStyle {
 }
 
 extension ButtonStyle where Self == PressableButtonStyle {
-    /// 全局统一按压反馈：外观模式选项 / 音源选择 / 倍速选项 / 章节列表等选择类控件使用
+    /// 全局统一按压反馈：外观选项 / 音源选择 / 倍速选项 / 章节列表等选择类控件使用
     static var pressable: PressableButtonStyle { PressableButtonStyle() }
 }

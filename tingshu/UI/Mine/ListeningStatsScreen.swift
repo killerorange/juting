@@ -1,3 +1,4 @@
+import Photos
 import SwiftUI
 import SwiftData
 import UIKit
@@ -7,6 +8,8 @@ import UIKit
 struct ListeningTrendScreen: View {
     @Environment(\.appContainer) private var container
     @AppStorage("profile_name") private var profileName = "小橘"
+    @AppStorage(ProfileSignature.storageKey)
+    private var profileSignature = ProfileSignature.defaultText
     @Query private var favorites: [FavoriteModel]
     @Query private var history: [HistoryModel]
 
@@ -16,8 +19,9 @@ struct ListeningTrendScreen: View {
     @State private var showAllBooks = false
     @State private var pendingDelete: BookStat? = nil
     @State private var shareImage: UIImage? = nil
-    @State private var showShare = false
+    @State private var showSharePreview = false
     @State private var refreshTick = 0
+    @State private var avatarStore = ProfileAvatarStore.shared
 
     enum Period: String, CaseIterable, Identifiable {
         case day = "日", week = "周", month = "月", year = "年", all = "全部"
@@ -34,8 +38,11 @@ struct ListeningTrendScreen: View {
     struct BookStat: Identifiable {
         let key: String
         let title: String
-        let ms: Int64
+        let ms: Int64          // 累计时长
+        let periodMs: Int64    // 本期时长（按书按天记录）
         let finished: Int
+        let coverUrl: String?
+        let subtitle: String?  // 主播/作者
         var id: String { key }
     }
 
@@ -43,59 +50,88 @@ struct ListeningTrendScreen: View {
     private var cal: Calendar { Calendar.current }
 
     var body: some View {
-        List {
-            Section {
-                headerCard
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4))
-            }
-            Section {
+        ScrollView {
+            VStack(spacing: 20) {
                 periodPicker
-                periodNav
-                chart
-            }
-            Section("单书排行") {
-                if ranking.isEmpty {
-                    Text("还没有收听记录，听一集后这里会出现排行。")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+
+                if period != .all {
+                    periodNav
+                }
+
+                // 数据卡 3+2，照橘读阅读统计
+                HStack(spacing: 12) {
+                    statCard(title: "本期时长", value: Self.durationText(periodTotalMs))
+                    statCard(title: "收听天数", value: "\(store?.listeningDays ?? 0) 天")
+                    statCard(title: "连续收听", value: "\(store?.streakDays ?? 0) 天")
+                }
+                HStack(spacing: 12) {
+                    statCard(title: "已听集数",
+                             value: "\(ListeningLibrary.shared.totalFinishedCount) 集")
+                    statCard(title: "收听书籍", value: "\(favorites.count) 本")
+                }
+
+                if currentBars.contains(where: { $0.ms > 0 }) {
+                    chart
                 } else {
-                    ForEach(visibleRanking) { book in
-                        rankingRow(book)
-                            .swipeActions(edge: .trailing) {
-                                Button(role: .destructive) {
+                    Text("这个区间还没有收听记录")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                        .padding(.vertical, 24)
+                }
+                if period == .day {
+                    Text("小时统计从本版开始记录，此前时段为 0。")
+                        .font(.caption2).foregroundStyle(.tertiary)
+                }
+
+                if !ranking.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("单书排行").font(.headline)
+                        VStack(spacing: 0) {
+                            ForEach(visibleRanking) { book in
+                                SwipeDeleteRow { rankingRow(book) } onDelete: {
                                     pendingDelete = book
-                                } label: {
-                                    Label("删除", systemImage: "trash")
+                                }
+                                if book.id != visibleRanking.last?.id {
+                                    Divider().padding(.leading, 102)
                                 }
                             }
-                    }
-                    if ranking.count > 5 {
-                        Button(showAllBooks ? "收起" : "展开全部 \(ranking.count) 本") {
-                            withAnimation { showAllBooks.toggle() }
                         }
-                        .font(.subheadline)
+                        .padding(.vertical, 8)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                    in: RoundedRectangle(cornerRadius: 24))
+                        if ranking.count > 5 {
+                            Button(showAllBooks ? "收起" : "展开全部（共 \(ranking.count) 本）") {
+                                withAnimation { showAllBooks.toggle() }
+                            }
+                            .font(.subheadline)
+                            .frame(maxWidth: .infinity)
+                        }
                     }
                 }
+
+                Text("累计收听 \(Self.durationText(store?.totalMs ?? 0)) · 共 \(store?.listeningDays ?? 0) 天")
+                    .font(.caption).foregroundStyle(.secondary)
             }
+            .padding(16)
+            .padding(.bottom, 72) // 避开迷你播放条
         }
-        .listStyle(.insetGrouped)
         .navigationTitle("收听统计")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     shareImage = renderShareImage()
-                    showShare = shareImage != nil
+                    showSharePreview = shareImage != nil
                 } label: {
                     Image(systemName: "square.and.arrow.up")
                 }
                 .accessibilityLabel("分享统计")
             }
         }
-        .sheet(isPresented: $showShare) {
+        .sheet(isPresented: $showSharePreview) {
             if let shareImage {
-                ActivityShareSheet(items: [shareImage])
+                SharePreviewSheet(image: shareImage)
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
             }
         }
         .confirmationDialog("删除这本书的统计记录？",
@@ -115,49 +151,21 @@ struct ListeningTrendScreen: View {
         .onChange(of: offset) { _, _ in selectedBar = nil }
     }
 
-    // MARK: - 顶部数据卡
+    // MARK: - 数据卡（照橘读 statCard）
 
-    private var headerCard: some View {
-        let bars = currentBars
-        let total = bars.reduce(Int64(0)) { $0 + $1.ms }
-        let activeDays = periodActiveDays
-        return VStack(spacing: 14) {
-            HStack(spacing: 0) {
-                statCell(Self.durationText(total), label: "\(periodTitle)收听")
-                divider
-                statCell("\(activeDays)", unit: "天", label: "收听天数")
-                divider
-                statCell("\(ListeningLibrary.shared.totalFinishedCount)", unit: "集", label: "已听集数")
-                divider
-                statCell("\(favorites.count)", unit: "本", label: "书架书籍")
-            }
-            Text("累计收听 \(Self.durationText(store?.totalMs ?? 0)) · 共 \(store?.listeningDays ?? 0) 天")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        .padding(.vertical, 18)
-        .padding(.horizontal, 8)
-        .background(Color(uiColor: .secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+    private var periodTotalMs: Int64 {
+        currentBars.reduce(Int64(0)) { $0 + $1.ms }
     }
 
-    private var divider: some View {
-        Rectangle().fill(Color.secondary.opacity(0.25)).frame(width: 0.5, height: 44)
-    }
-
-    private func statCell(_ value: String, unit: String = "", label: String) -> some View {
-        VStack(spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text(value)
-                    .font(.system(size: 26, weight: .bold))
-                    .monospacedDigit().lineLimit(1).minimumScaleFactor(0.55)
-                if !unit.isEmpty {
-                    Text(unit).font(.subheadline).foregroundStyle(.secondary)
-                }
-            }
-            Text(label).font(.caption).foregroundStyle(.secondary)
+    private func statCard(title: String, value: String) -> some View {
+        VStack(spacing: 4) {
+            Text(value).font(.headline).lineLimit(1).minimumScaleFactor(0.7)
+            Text(title).font(.caption).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity)
+        .padding(.vertical, 14)
+        .background(Color(uiColor: .secondarySystemBackground),
+                    in: RoundedRectangle(cornerRadius: 14))
     }
 
     // MARK: - 周期切换与翻期
@@ -167,8 +175,6 @@ struct ListeningTrendScreen: View {
             ForEach(Period.allCases) { Text($0.rawValue).tag($0) }
         }
         .pickerStyle(.segmented)
-        .listRowBackground(Color.clear)
-        .listRowInsets(EdgeInsets(top: 2, leading: 4, bottom: 2, trailing: 4))
     }
 
     private var periodNav: some View {
@@ -176,51 +182,31 @@ struct ListeningTrendScreen: View {
             Button {
                 offset -= 1
             } label: {
-                Image(systemName: "chevron.left")
-                    .frame(width: 34, height: 34)
-                    .glassCapsule(interactive: true, enabled: period != .all)
+                Image(systemName: "chevron.left").frame(width: 36, height: 36)
             }
-            .buttonStyle(.plain)
-            .disabled(period == .all)
-            .opacity(period == .all ? 0.3 : 1)
             Spacer()
-            Text(periodTitle)
-                .font(.subheadline.weight(.semibold))
+            Text(periodTitle).font(.headline)
             Spacer()
             Button {
                 offset += 1
             } label: {
-                Image(systemName: "chevron.right")
-                    .frame(width: 34, height: 34)
-                    .glassCapsule(interactive: true, enabled: offset < 0)
+                Image(systemName: "chevron.right").frame(width: 36, height: 36)
             }
-            .buttonStyle(.plain)
             .disabled(offset >= 0)
             .opacity(offset >= 0 ? 0.3 : 1)
         }
-        .listRowBackground(Color.clear)
-        .listRowInsets(EdgeInsets(top: 2, leading: 4, bottom: 2, trailing: 4))
     }
 
     private var periodTitle: String {
-        let base = periodBaseDate
         let f = DateFormatter()
         switch period {
-        case .day:
-            if offset == 0 { return "今天" }
-            f.dateFormat = "M月d日"; return f.string(from: base)
-        case .week:
-            if offset == 0 { return "本周" }
-            f.dateFormat = "M月d日"
-            let end = cal.date(byAdding: .day, value: 6, to: base) ?? base
-            return "\(f.string(from: base)) – \(f.string(from: end))"
-        case .month:
-            f.dateFormat = "yyyy年M月"; return f.string(from: base)
-        case .year:
-            f.dateFormat = "yyyy年"; return f.string(from: base)
-        case .all:
-            return "全部"
+        case .day: f.dateFormat = "M月d日"
+        case .week: f.dateFormat = "M月d日起一周"
+        case .month: f.dateFormat = "yyyy年M月"
+        case .year: f.dateFormat = "yyyy年"
+        case .all: return "全部"
         }
+        return f.string(from: periodBaseDate)
     }
 
     /// 当前期起始日（周=周一，月=1日，年=1月1日）。
@@ -241,18 +227,6 @@ struct ListeningTrendScreen: View {
             return cal.date(byAdding: .year, value: offset, to: first) ?? first
         case .all:
             return today
-        }
-    }
-
-    private var periodActiveDays: Int {
-        let daily = store?.dailyMs ?? [:]
-        switch period {
-        case .day:
-            return (daily[Self.dayKey(periodBaseDate)] ?? 0) > 0 ? 1 : 0
-        case .week, .month, .year:
-            return dayKeysInPeriod.filter { (daily[$0] ?? 0) > 0 }.count
-        case .all:
-            return store?.listeningDays ?? 0
         }
     }
 
@@ -287,11 +261,11 @@ struct ListeningTrendScreen: View {
                     ms: hourly[String(format: "%@-%02d", day, h)] ?? 0)
             }
         case .week:
-            let names = ["一", "二", "三", "四", "五", "六", "日"]
+            let names = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
             return (0..<7).map { i in
                 let d = cal.date(byAdding: .day, value: i, to: base) ?? base
                 return Bar(id: i, label: names[i],
-                           detailLabel: "周\(names[i]) \(Self.monthDay(d))",
+                           detailLabel: "\(names[i]) \(Self.monthDay(d))",
                            ms: daily[Self.dayKey(d)] ?? 0)
             }
         case .month:
@@ -327,44 +301,40 @@ struct ListeningTrendScreen: View {
         let selected = selectedBar.flatMap { id in bars.first { $0.id == id } }
             ?? bars.first { $0.id == defaultBarId }
             ?? bars.last
-        return VStack(spacing: 10) {
-            // 点选气泡：数值 + 时段，照橘读柱状图点选
-            if let selected {
-                HStack(spacing: 6) {
-                    Text(selected.detailLabel).foregroundStyle(.secondary)
-                    Text(Self.durationText(selected.ms)).fontWeight(.semibold)
+        return VStack(spacing: 6) {
+            // 点选气泡：照橘读，蓝色底白字
+            GeometryReader { geo in
+                if let selected, let idx = bars.firstIndex(where: { $0.id == selected.id }),
+                   !bars.isEmpty {
+                    let center = geo.size.width * (CGFloat(idx) + 0.5) / CGFloat(bars.count)
+                    Text("\(selected.detailLabel) · \(Self.durationText(selected.ms))")
+                        .font(.subheadline.bold()).foregroundStyle(.white)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 8))
+                        .fixedSize()
+                        .position(x: min(max(center, 70), geo.size.width - 70), y: 16)
                 }
-                .font(.subheadline)
-                .padding(.horizontal, 14).padding(.vertical, 7)
-                .glassCapsule()
             }
-            HStack(alignment: .bottom, spacing: bars.count > 14 ? 3 : 8) {
+            .frame(height: 36)
+            HStack(alignment: .bottom, spacing: bars.count > 14 ? 2 : 6) {
                 ForEach(bars) { bar in
-                    VStack(spacing: 6) {
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(bar.id == selected?.id
-                                  ? Color.primary
-                                  : Color.primary.opacity(bar.ms > 0 ? 0.35 : 0.10))
-                            .frame(height: max(4, 130 * CGFloat(bar.ms) / CGFloat(maxMs)))
-                        Text(bar.label)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .fixedSize()
-                            .frame(height: 14)
+                    VStack(spacing: 4) {
+                        RoundedRectangle(cornerRadius: 3)
+                            .fill(bar.ms > 0 ? Color.accentColor : Color(uiColor: .systemGray5))
+                            .frame(height: max(3, 110 * CGFloat(bar.ms) / CGFloat(maxMs)))
+                        if !bar.label.isEmpty {
+                            Text(bar.label).font(.caption2).foregroundStyle(.secondary)
+                                .lineLimit(1).minimumScaleFactor(0.6)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
                     }
                     .frame(maxWidth: .infinity)
                     .contentShape(Rectangle())
                     .onTapGesture { selectedBar = bar.id }
                 }
             }
-            .frame(height: 160, alignment: .bottom)
-            if period == .day {
-                Text("小时统计从本版开始记录，此前时段为 0。")
-                    .font(.caption2).foregroundStyle(.tertiary)
-            }
+            .frame(height: 140, alignment: .bottom)
         }
-        .padding(.vertical, 6)
     }
 
     /// 未点选时默认选中当前时段的柱子（本期=现在，往期=该期最后一根）。
@@ -386,21 +356,54 @@ struct ListeningTrendScreen: View {
     private var ranking: [BookStat] {
         _ = refreshTick
         let bookMs = store?.bookMs ?? [:]
+        let bookDaily = store?.bookDailyMs ?? [:]
         let titles = store?.bookTitles ?? [:]
         var nameByKey: [String: String] = titles
-        for fav in favorites { nameByKey["\(fav.src):\(fav.albumId)"] = fav.title }
-        for h in history { nameByKey["\(h.src):\(h.albumId)"] = h.albumTitle }
+        var coverByKey: [String: String] = [:]
+        var subByKey: [String: String] = [:]
+        for fav in favorites {
+            let k = "\(fav.src):\(fav.albumId)"
+            nameByKey[k] = fav.title
+            if let c = fav.coverUrl { coverByKey[k] = c }
+            if let t = fav.teller ?? fav.author, !t.isEmpty { subByKey[k] = t }
+        }
+        for h in history {
+            let k = "\(h.src):\(h.albumId)"
+            nameByKey[k] = h.albumTitle
+            if coverByKey[k] == nil, let c = h.coverUrl { coverByKey[k] = c }
+        }
+        // 本期 day keys（全部=不限）
+        let periodKeys: Set<String>? = period == .all ? nil : Set(dayKeysInPeriod)
         let keys = Set(bookMs.keys).union(ListeningLibrary.shared.heardKeys)
             .subtracting(store?.hiddenBookKeys ?? [])
         return keys.map { key in
-            BookStat(key: key,
-                     title: nameByKey[key] ?? "未知书籍",
-                     ms: bookMs[key] ?? 0,
-                     finished: ListeningLibrary.shared.finishedCount(for: key))
+            let total = bookMs[key] ?? 0
+            var periodMs: Int64
+            if let periodKeys {
+                periodMs = bookDaily
+                    .filter { $0.key.hasPrefix("\(key)|") }
+                    .filter { periodKeys.contains(String($0.key.dropFirst(key.count + 1))) }
+                    .values.reduce(Int64(0), +)
+                // 按书按天记录本版才开始；本期且该书尚无按天记录时，
+                // 累计全部发生在本版上线后（即本期内），以累计作本期。
+                if periodMs == 0, offset == 0,
+                   !bookDaily.keys.contains(where: { $0.hasPrefix("\(key)|") }) {
+                    periodMs = total
+                }
+            } else {
+                periodMs = total
+            }
+            return BookStat(key: key,
+                            title: nameByKey[key] ?? "未知书籍",
+                            ms: total,
+                            periodMs: periodMs,
+                            finished: ListeningLibrary.shared.finishedCount(for: key),
+                            coverUrl: coverByKey[key],
+                            subtitle: subByKey[key])
         }
-        .filter { $0.ms > 0 || $0.finished > 0 }
+        .filter { $0.periodMs > 0 || (period == .all && $0.finished > 0) }
         .sorted {
-            if $0.ms != $1.ms { return $0.ms > $1.ms }
+            if $0.periodMs != $1.periodMs { return $0.periodMs > $1.periodMs }
             return $0.finished > $1.finished
         }
     }
@@ -410,27 +413,36 @@ struct ListeningTrendScreen: View {
     }
 
     private func rankingRow(_ book: BookStat) -> some View {
-        let maxMs = max(ranking.map(\.ms).max() ?? 0, 1)
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(book.title).lineLimit(1)
-                Spacer()
-                Text(book.ms > 0
-                     ? "\(Self.durationText(book.ms)) · \(book.finished) 集"
-                     : "\(book.finished) 集")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            if book.ms > 0 {
-                GeometryReader { geo in
-                    RoundedRectangle(cornerRadius: 3)
-                        .fill(Color.primary.opacity(0.55))
-                        .frame(width: geo.size.width * CGFloat(book.ms) / CGFloat(maxMs))
+        HStack(spacing: 14) {
+            Group {
+                if let cover = book.coverUrl, !cover.isEmpty {
+                    CoverImage(url: cover, size: 76)
+                } else {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10)
+                            .fill(Color(red: 0.13, green: 0.28, blue: 0.55))
+                        Text(book.title).font(.caption2).foregroundStyle(.white)
+                            .lineLimit(3).padding(4)
+                    }
                 }
-                .frame(height: 5)
             }
+            .frame(width: 76, height: 76)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            VStack(alignment: .leading, spacing: 5) {
+                Text(book.title).font(.headline).lineLimit(2)
+                if let sub = book.subtitle {
+                    Text(sub).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Text("本期 \(Self.durationText(book.periodMs)) · 累计 \(Self.durationText(book.ms))")
+                    .font(.subheadline)
+                if book.finished > 0 {
+                    Text("已听完 \(book.finished) 集")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 12)
     }
 
     private func deleteStat(_ book: BookStat) {
@@ -443,13 +455,22 @@ struct ListeningTrendScreen: View {
 
     @MainActor
     private func renderShareImage() -> UIImage? {
+        let rangeTitle: String = switch period {
+        case .day: "今日 · \(periodTitle)"
+        case .week: "本周 · \(periodTitle)"
+        case .month: "本月 · \(periodTitle)"
+        case .year: "本年 · \(periodTitle)"
+        case .all: "全部收听"
+        }
         let card = ShareCardView(
             name: profileName,
-            totalText: Self.durationText(store?.totalMs ?? 0),
-            days: store?.listeningDays ?? 0,
-            finished: ListeningLibrary.shared.totalFinishedCount,
-            shelf: favorites.count,
-            topBooks: Array(ranking.prefix(3)))
+            signature: profileSignature,
+            avatarImage: avatarStore.image,
+            rangeTitle: rangeTitle,
+            totalText: "\(Self.durationText(periodTotalMs)) · \(ListeningLibrary.shared.totalFinishedCount) 集",
+            daysText: "收听 \(store?.listeningDays ?? 0) 天 · 连续收听 \(store?.streakDays ?? 0) 天",
+            bars: currentBars,
+            topBooks: Array(ranking.prefix(10)))
         let renderer = ImageRenderer(content: card)
         renderer.scale = 3
         return renderer.uiImage
@@ -478,77 +499,239 @@ struct ListeningTrendScreen: View {
     }
 }
 
-/// 分享卡：资料 + 四项统计 + 排行前三，简约白底。
+/// 分享卡：照橘读 StatsShareCard——头像+报告标题、总时长、蓝柱图、单书排行。
 private struct ShareCardView: View {
     let name: String
+    let signature: String
+    let avatarImage: UIImage?
+    let rangeTitle: String
     let totalText: String
-    let days: Int
-    let finished: Int
-    let shelf: Int
+    let daysText: String
+    let bars: [ListeningTrendScreen.Bar]
     let topBooks: [ListeningTrendScreen.BookStat]
 
     var body: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "headphones")
-                .font(.system(size: 48, weight: .medium))
-                .foregroundStyle(Color.orange)
-            VStack(spacing: 4) {
-                Text(name).font(.system(size: 26, weight: .bold))
-                Text("让听书回到你喜欢的样子")
-                    .font(.subheadline).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 28) {
+            HStack(spacing: 14) {
+                ProfileAvatarView(image: avatarImage, size: 56)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(name)的收听报告").font(.title3.weight(.bold))
+                    Text(rangeTitle).font(.subheadline).foregroundStyle(.secondary)
+                    Text(signature).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
             }
-            HStack(spacing: 0) {
-                cell(totalText, "累计收听")
-                cell("\(days) 天", "收听天数")
-                cell("\(finished) 集", "已听集数")
-                cell("\(shelf) 本", "书架书籍")
+            VStack(spacing: 8) {
+                Text(totalText)
+                    .font(.system(size: 36, weight: .bold))
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                Text(daysText).font(.subheadline).foregroundStyle(.secondary)
             }
-            .padding(.vertical, 16)
-            .background(Color(uiColor: .secondarySystemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .frame(maxWidth: .infinity)
+            barChart
             if !topBooks.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("收听最多").font(.headline)
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("单书排行").font(.headline)
                     ForEach(Array(topBooks.enumerated()), id: \.element.id) { i, book in
                         HStack {
-                            Text("\(i + 1)").foregroundStyle(.secondary)
-                            Text(book.title).lineLimit(1)
+                            Text("\(i + 1). \(book.title)").lineLimit(1)
                             Spacer()
-                            Text(book.ms > 0
-                                 ? ListeningTrendScreen.durationText(book.ms)
-                                 : "\(book.finished) 集")
+                            Text(ListeningTrendScreen.durationText(book.periodMs))
                                 .foregroundStyle(.secondary)
                         }
                         .font(.subheadline)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
             Text("橘听 · 收听统计")
-                .font(.caption).foregroundStyle(.tertiary)
+                .font(.caption).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
         }
-        .padding(28)
-        .frame(width: 360)
-        .background(Color(uiColor: .systemBackground))
+        .padding(36)
+        .frame(width: 450)
+        .background(Color(uiColor: .systemGroupedBackground))
         .environment(\.colorScheme, .light)
     }
 
-    private func cell(_ value: String, _ label: String) -> some View {
-        VStack(spacing: 5) {
-            Text(value)
-                .font(.system(size: 17, weight: .bold))
-                .lineLimit(1).minimumScaleFactor(0.6)
-            Text(label).font(.caption).foregroundStyle(.secondary)
+    private var barChart: some View {
+        let maxMs = max(bars.map(\.ms).max() ?? 0, 1)
+        return HStack(alignment: .bottom, spacing: bars.count > 14 ? 2 : 8) {
+            ForEach(bars) { bar in
+                VStack(spacing: 6) {
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(bar.ms == maxMs && bar.ms > 0
+                              ? Color.accentColor : Color.accentColor.opacity(0.35))
+                        .frame(height: max(6, 110 * CGFloat(bar.ms) / CGFloat(maxMs)))
+                    if bars.count <= 14, !bar.label.isEmpty {
+                        Text(bar.label).font(.caption2).foregroundStyle(.secondary)
+                            .lineLimit(1).minimumScaleFactor(0.6)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+            }
         }
-        .frame(maxWidth: .infinity)
+        .frame(height: 140, alignment: .bottom)
+        .padding(20)
+        .background(Color(uiColor: .secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 20))
     }
 }
 
-/// 系统分享面板（存相册 / 发微信等）。
-private struct ActivityShareSheet: UIViewControllerRepresentable {
-    let items: [Any]
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
+/// 左滑露出删除按钮的行（照橘读 SwipeDeleteRow），高度随内容自适应。
+private struct SwipeDeleteRow<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    let onDelete: () -> Void
+    @State private var offset: CGFloat = 0
+    @State private var base: CGFloat = 0
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            Button(role: .destructive) {
+                offset = 0; base = 0
+                onDelete()
+            } label: {
+                VStack(spacing: 4) {
+                    Image(systemName: "trash")
+                    Text("删除记录").font(.caption)
+                }
+                .foregroundStyle(.white)
+                .frame(width: 88)
+                .frame(maxHeight: .infinity)
+                .background(Color.red.opacity(offset == 0 ? 0 : 1))
+            }
+            content()
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(Color(uiColor: .secondarySystemGroupedBackground))
+                .offset(x: offset)
+                .gesture(DragGesture(minimumDistance: 24)
+                    .onChanged { value in
+                        if abs(value.translation.width) > abs(value.translation.height) {
+                            offset = min(0, max(-88, base + value.translation.width))
+                        }
+                    }
+                    .onEnded { _ in
+                        offset = offset < -44 ? -88 : 0
+                        base = offset
+                    })
+        }
+        .clipped()
     }
-    func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
+}
+
+/// 分享预览页：先看大图，再保存或分享；预览与分享使用同一张渲染结果。
+private struct SharePreviewSheet: View {
+    let image: UIImage
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var isSaving = false
+    @State private var didSave = false
+    @State private var saveError: String? = nil
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 18) {
+                ScrollView {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                                .stroke(Color.primary.opacity(0.08), lineWidth: 0.75)
+                        }
+                        .shadow(color: Color.black.opacity(0.14), radius: 18, y: 8)
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 12)
+                        .accessibilityLabel("收听统计分享图预览")
+                }
+
+                HStack(spacing: 12) {
+                    Button {
+                        saveToPhotoLibrary()
+                    } label: {
+                        Label(didSave ? "已保存" : "保存图片",
+                              systemImage: didSave ? "checkmark.circle.fill" : "arrow.down.to.line")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .glassCapsule(interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isSaving || didSave)
+
+                    ShareLink(
+                        item: Image(uiImage: image),
+                        preview: SharePreview("橘听 · 收听统计",
+                                              image: Image(uiImage: image))
+                    ) {
+                        Label("分享", systemImage: "square.and.arrow.up")
+                            .font(.headline)
+                            .foregroundStyle(Color.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .background(Color.accentColor, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 22)
+                .padding(.bottom, 12)
+            }
+            .background(Color(uiColor: .systemGroupedBackground))
+            .navigationTitle("分享预览")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .overlay(alignment: .top) {
+                if didSave {
+                    Label("已保存到相册", systemImage: "checkmark.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .glassCapsule()
+                        .padding(.top, 12)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
+            .animation(.easeInOut(duration: 0.25), value: didSave)
+            .alert("保存失败", isPresented: Binding(
+                get: { saveError != nil },
+                set: { if !$0 { saveError = nil } }
+            )) {
+                Button("好", role: .cancel) { saveError = nil }
+            } message: {
+                Text(saveError ?? "")
+            }
+        }
+    }
+
+    private func saveToPhotoLibrary() {
+        guard !isSaving, !didSave else { return }
+        isSaving = true
+
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else {
+                Task { @MainActor in
+                    isSaving = false
+                    saveError = "没有相册写入权限，请在系统设置里允许橘听添加照片后再试。"
+                }
+                return
+            }
+
+            PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAsset(from: image)
+            } completionHandler: { success, error in
+                Task { @MainActor in
+                    isSaving = false
+                    if success {
+                        didSave = true
+                    } else {
+                        saveError = error?.localizedDescription ?? "图片未能保存到相册，请稍后再试。"
+                    }
+                }
+            }
+        }
+    }
 }

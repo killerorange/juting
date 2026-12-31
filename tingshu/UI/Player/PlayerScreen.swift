@@ -218,24 +218,11 @@ struct PlayerScreen: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    DotProgress(
-                        value: (pm?.durationMs ?? 0) > 0 ? Double(pm?.currentPositionMs ?? 0) / Double(pm!.durationMs) : 0,
-                        buffered: pm?.bufferedFraction ?? 0,
-                        onSeek: { pct in
-                            let pos = Int64(Double(pm?.durationMs ?? 0) * pct)
-                            pm?.seek(to: pos)
-                        }
-                    )
-                    .frame(height: 40)
-                    .padding(.horizontal)
-
-                    HStack {
-                        Text(formatMs(pm?.currentPositionMs ?? 0)).font(.caption).monospacedDigit()
-                            .accessibilityIdentifier("player_time_label")
-                        Spacer()
-                        Text(formatMs(pm?.durationMs ?? 0)).font(.caption).monospacedDigit()
+                    // 进度区隔离子视图：currentPositionMs 每秒跳动，只重绘进度条与时间，
+                    // 不牵连封面/工具行玻璃/菜单整页重算。
+                    if let pm {
+                        PlayerProgressSection(pm: pm)
                     }
-                    .padding(.horizontal)
 
                     // 播放器控制行 5 键：上/下章分列两端，15 秒后退/前进置于中间。
                     HStack(spacing: max(4, min(20, (geo.size.width - 270) / 4))) {
@@ -253,6 +240,7 @@ struct PlayerScreen: View {
                         Button { pm?.togglePlayPause() } label: {
                             Image(systemName: (pm?.isPlaying ?? false) ? "pause.circle.fill" : "play.circle.fill")
                                 .font(.system(size: 76))
+                                .foregroundStyle(Color.accentColor)
                         }
                         // build 45 · CI 第一轮（反馈 2c）：播放/暂停按钮此前只有 SF
                         // Symbol 无文本——XCUITest「暂停」断言永不命中（H 播放态判据
@@ -394,5 +382,36 @@ struct PlayerScreen: View {
     private var shareText: String {
         let title = pm?.currentAlbumTitle ?? ""
         return title.isEmpty ? "推荐使用橘听" : "我在橘听听《\(title)》，推荐给你"
+    }
+}
+
+/// 播放页进度区（隔离 1Hz 进度刷新）。
+private struct PlayerProgressSection: View {
+    let pm: PlaybackManager
+    var body: some View {
+        VStack(spacing: 0) {
+            DotProgress(
+                value: pm.durationMs > 0 ? Double(pm.currentPositionMs) / Double(pm.durationMs) : 0,
+                buffered: pm.bufferedFraction,
+                onSeek: { pct in
+                    pm.seek(to: Int64(Double(pm.durationMs) * pct))
+                }
+            )
+            .frame(height: 40)
+            .padding(.horizontal)
+
+            HStack {
+                Text(formatMs(pm.currentPositionMs)).font(.caption).monospacedDigit()
+                    .accessibilityIdentifier("player_time_label")
+                Spacer()
+                Text(formatMs(pm.durationMs)).font(.caption).monospacedDigit()
+            }
+            .padding(.horizontal)
+        }
+    }
+
+    private func formatMs(_ ms: Int64) -> String {
+        let sec = ms / 1000
+        return String(format: "%02d:%02d", sec / 60, sec % 60)
     }
 }

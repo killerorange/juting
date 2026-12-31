@@ -47,6 +47,24 @@ final class ThemeStoreTests: XCTestCase {
         XCTAssertEqual(reloaded.themeMode, ThemeStore.MODE_LIGHT, "同一 defaults 重建后应读到已存值")
     }
 
+    /// 橘听：菜单点选先保存选中值，根视图应用值等菜单收起后才翻，
+    /// 避免菜单动画中全树翻色卡顿/残影。
+    @MainActor
+    func testAppliedModeWaitsForMenuDismissal() async throws {
+        let defaults = try makeDefaults()
+        let store = ThemeStore(defaults: defaults)
+        XCTAssertEqual(store.appliedThemeMode, ThemeStore.MODE_FOLLOW_SYSTEM)
+
+        store.setMode(ThemeStore.MODE_DARK)
+        XCTAssertEqual(store.themeMode, ThemeStore.MODE_DARK, "选中值应立即更新（菜单对勾/行文字）")
+        XCTAssertEqual(store.appliedThemeMode, ThemeStore.MODE_FOLLOW_SYSTEM,
+                       "菜单收起前不应翻色")
+
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(store.appliedThemeMode, ThemeStore.MODE_DARK,
+                       "菜单收起后应应用新外观")
+    }
+
     // MARK: - 辅助
 
     private func makeDefaults() throws -> UserDefaults {

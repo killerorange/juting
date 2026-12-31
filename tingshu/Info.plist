@@ -50,6 +50,8 @@
     </dict>
     <key>UIApplicationSupportsIndirectInputEvents</key>
     <true/>
+    <key>NSPhotoLibraryAddUsageDescription</key>
+    <string>用于把收听统计分享图保存到你的相册</string>
     <key>UILaunchScreen</key>
     <dict/>
     <key>UIRequiredDeviceCapabilities</key>

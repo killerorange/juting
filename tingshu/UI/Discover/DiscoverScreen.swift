@@ -68,6 +68,9 @@ struct DiscoverScreen: View {
     /// 橘听单源搜索的超时。3 秒护栏是多源时代为了不让慢源拖住其他源；
     /// 现在只有听友，按接口层「10 秒超时 + 换线重试一次」放宽。
     private static let searchTimeout: Duration = .seconds(22)
+    /// 搜索页底部留白：迷你播放条在搜索 Tab 隐藏，只需避开底部原生
+    /// 搜索框（约 50 高 + 间距），末行不被搜索框挡即可。
+    private static let searchBottomInset: CGFloat = 72
 
     /// build 21 · 反馈 7：发现页搜索框同步写入搜索历史
     private let historyStore = SearchHistoryStore()
@@ -174,8 +177,8 @@ struct DiscoverScreen: View {
             }
             // 搜索页保留原生顶栏（照橘读），.searchable 才有完整挂载环境；
             // 发现页继续隐藏顶栏。
-            .navigationTitle(mode == .search ? "搜索" : "")
-            .navigationBarTitleDisplayMode(.inline)
+            .navigationTitle(mode == .search ? "搜索" : "发现")
+            .navigationBarTitleDisplayMode(mode == .search ? .inline : .large)
             .toolbar(mode == .discover ? .hidden : .visible, for: .navigationBar)
             .onAppear {
                 history = historyStore.all
@@ -235,7 +238,7 @@ struct DiscoverScreen: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 8)
-                .padding(.bottom, 96)
+                .padding(.bottom, Self.searchBottomInset)
             }
             .scrollDismissesKeyboard(.immediately)
         }
@@ -538,7 +541,7 @@ struct DiscoverScreen: View {
             Spacer()
             Text("没有找到「\(submitted)」相关的有声书").foregroundStyle(.secondary)
             Spacer()
-            failedSourceFooter.padding(.horizontal).padding(.bottom, 96)
+            failedSourceFooter.padding(.horizontal).padding(.bottom, Self.searchBottomInset)
         } else {
             let groups = EditionGroup.results(searchResults, matching: submitted, preserving: openedOrder)
             List {
@@ -554,14 +557,14 @@ struct DiscoverScreen: View {
             }
             .id(searchRevision)
             .listStyle(.plain)
-            .contentMargins(.bottom, 96, for: .scrollContent)
+            .contentMargins(.bottom, Self.searchBottomInset, for: .scrollContent)
             .scrollDismissesKeyboard(.immediately)
         }
     }
 
     private func selectionBackground(_ selected: Bool) -> some View {
         RoundedRectangle(cornerRadius: 12)
-            .fill(selected ? Color.primary.opacity(0.06) : Color.clear)
+            .fill(selected ? Color.accentColor.opacity(0.08) : Color.clear)
             .padding(.horizontal, 8)
     }
 
@@ -577,7 +580,7 @@ struct DiscoverScreen: View {
             .listRowBackground(selectionBackground(lastOpenedEdition == book.listeningKey))
         }
         .listStyle(.plain)
-        .contentMargins(.bottom, 96, for: .scrollContent)
+        .contentMargins(.bottom, Self.searchBottomInset, for: .scrollContent)
         .navigationTitle("选择版本")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -631,10 +634,10 @@ struct DiscoverScreen: View {
             Text(cat.name)
                 .font(.subheadline)
                 .fontWeight(selected ? .semibold : .regular)
-                .foregroundStyle(selected ? Color(.systemBackground) : Color.primary)
+                .foregroundStyle(selected ? Color.white : Color.primary)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 7)
-                .background(Capsule().fill(selected ? Color.primary : Color(.systemGray6)))
+                .background(Capsule().fill(selected ? Color.accentColor : Color(.systemGray6)))
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -671,7 +674,7 @@ struct DiscoverScreen: View {
                         NavigationLink {
                             AlbumScreen(album: album)
                         } label: {
-                            BookTile(book: album)
+                            BookTile(book: album).equatable()
                         }.buttonStyle(.plain)
                         .accessibilityIdentifier("discover_album_row_\(idx)")
                         // 橘听分页修复：靠 LazyVGrid 末尾条目出现触发加载更多。
@@ -932,7 +935,7 @@ private struct DiscoverResultLabel: View {
 }
 #endif
 
-struct AlbumRow: View {
+struct AlbumRow: View, Equatable {
     let album: Album
     var body: some View {
         HStack(spacing: 12) {

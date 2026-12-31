@@ -2,7 +2,7 @@ import Foundation
 import Observation
 import SwiftUI
 
-/// 外观模式唯一数据源。
+/// 外观唯一数据源。
 /// 修复（Bug 3）：原实现是普通类 + MineScreen 里另有一份 @AppStorage("theme_mode") 双入口，
 /// 且全工程无任何 .preferredColorScheme 消费——设置只存不用，切换外观无效果。
 /// 现改为 @Observable，UI 在根视图读取 themeMode 驱动 .preferredColorScheme，切换即时生效。
@@ -17,7 +17,8 @@ final class ThemeStore {
 
     private let defaults: UserDefaults
 
-    /// 当前模式（0 浅色 / 1 深色 / 2 跟随系统）
+    /// 用户选中的模式（0 浅色 / 1 深色 / 2 跟随系统）。
+    /// 菜单对勾与设置行右侧文字读这个值，点选后立即更新并保存。
     var themeMode: Int {
         didSet {
             guard oldValue != themeMode else { return }
@@ -25,16 +26,41 @@ final class ThemeStore {
         }
     }
 
+    /// 已应用到根视图的模式。橘听：外观菜单点选后若立刻改根视图
+    /// preferredColorScheme，菜单收起动画还没结束就会全树翻色，
+    /// 液态玻璃底栏/菜单残影一起重算，真机表现为卡顿和黑块。
+    /// 因此选中值先保存，应用值等菜单收起（约 0.35s）后再平滑切换。
+    private(set) var appliedThemeMode: Int
+
+    @ObservationIgnored private var pendingApplyTask: Task<Void, Never>?
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         // 未设置时默认跟随系统（与原 @AppStorage 默认值 2 一致）
-        themeMode = defaults.object(forKey: Self.storageKey) == nil
+        let initialMode = defaults.object(forKey: Self.storageKey) == nil
             ? Self.MODE_FOLLOW_SYSTEM
             : defaults.integer(forKey: Self.storageKey)
+        themeMode = initialMode
+        appliedThemeMode = initialMode
     }
 
     func setMode(_ mode: Int) {
-        themeMode = min(max(mode, Self.MODE_LIGHT), Self.MODE_FOLLOW_SYSTEM)
+        let clamped = min(max(mode, Self.MODE_LIGHT), Self.MODE_FOLLOW_SYSTEM)
+        themeMode = clamped
+
+        pendingApplyTask?.cancel()
+        pendingApplyTask = nil
+        guard clamped != appliedThemeMode else { return }
+
+        pendingApplyTask = Task { @MainActor [weak self] in
+            // 等原生 Menu 收起动画结束，再翻色，避免与菜单/玻璃底栏同帧重算。
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, let self, self.themeMode == clamped else { return }
+            withAnimation(.easeInOut(duration: 0.3)) {
+                self.appliedThemeMode = clamped
+            }
+            self.pendingApplyTask = nil
+        }
     }
 
     /// 0/1/2 → ColorScheme 映射（nil = 跟随系统）；纯函数，根视图与单测共用
@@ -63,6 +89,9 @@ final class ListeningTimeStore {
     private let kBookMs = "listening_book_ms"
     private let kBookTitle = "listening_book_title"
     private let kBookHidden = "listening_book_hidden"
+    /// 橘听收听统计照橘读：按书按天时长（listeningKey|yyyy-MM-dd → 毫秒），
+    /// 算单书排行「本期时长」；从本版起记，此前只有按书累计。
+    private let kBookDaily = "listening_book_daily_ms"
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) { self.defaults = defaults }
@@ -160,6 +189,10 @@ final class ListeningTimeStore {
             var books = defaults.dictionary(forKey: kBookMs) as? [String: NSNumber] ?? [:]
             books[bookKey] = NSNumber(value: (books[bookKey]?.int64Value ?? 0) + ms)
             defaults.set(books, forKey: kBookMs)
+            var bookDaily = defaults.dictionary(forKey: kBookDaily) as? [String: NSNumber] ?? [:]
+            let bdKey = "\(bookKey)|\(today)"
+            bookDaily[bdKey] = NSNumber(value: (bookDaily[bdKey]?.int64Value ?? 0) + ms)
+            defaults.set(bookDaily, forKey: kBookDaily)
             if let bookTitle, !bookTitle.isEmpty {
                 var titles = defaults.dictionary(forKey: kBookTitle) as? [String: String] ?? [:]
                 titles[bookKey] = bookTitle
@@ -197,6 +230,12 @@ final class ListeningTimeStore {
             .mapValues { $0.int64Value }
     }
 
+    /// 按书按天时长（listeningKey|yyyy-MM-dd → 毫秒）。
+    var bookDailyMs: [String: Int64] {
+        (defaults.dictionary(forKey: kBookDaily) as? [String: NSNumber] ?? [:])
+            .mapValues { $0.int64Value }
+    }
+
     /// 按书书名（listeningKey → 书名）。
     var bookTitles: [String: String] {
         defaults.dictionary(forKey: kBookTitle) as? [String: String] ?? [:]
@@ -219,6 +258,9 @@ final class ListeningTimeStore {
         var titles = defaults.dictionary(forKey: kBookTitle) as? [String: String] ?? [:]
         titles.removeValue(forKey: key)
         defaults.set(titles, forKey: kBookTitle)
+        var bookDaily = defaults.dictionary(forKey: kBookDaily) as? [String: NSNumber] ?? [:]
+        bookDaily = bookDaily.filter { !$0.key.hasPrefix("\(key)|") }
+        defaults.set(bookDaily, forKey: kBookDaily)
     }
 
     /// 橘听资料卡：累计收听天数（按天记录中时长 > 0 的天数）。

@@ -5,6 +5,9 @@ import SwiftUI
 struct DownloadsScreen: View {
     @Environment(\.appContainer) private var container
     @Environment(\.openPlayer) private var openPlayer
+    @State private var isSelecting = false
+    @State private var selectedIds: Set<String> = []
+    @State private var showDeleteConfirm = false
 
     private var manager: ChapterDownloadManager { .shared }
 
@@ -30,13 +33,22 @@ struct DownloadsScreen: View {
                     systemImage: "arrow.down.circle",
                     description: Text("在书籍详情页点章节右侧的下载图标，下载后可离线收听，也能在「文件」App 里查看。"))
             }
+            if !manager.records.isEmpty {
+                Section {
+                    Text("已下载的文件在「文件」App → 浏览 → 我的 iPhone → 橘听 → 书名文件夹里。下载中和排队中的章节完成前不会出现，下载时请保持橘听在前台。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
             ForEach(groups, id: \.id) { group in
                 Section(group.album.title) {
                     ForEach(group.records) { record in
                         row(record)
                             .swipeActions {
-                                Button("删除", role: .destructive) {
-                                    manager.delete(id: record.id)
+                                if !isSelecting {
+                                    Button("删除", role: .destructive) {
+                                        manager.delete(id: record.id)
+                                    }
                                 }
                             }
                     }
@@ -46,11 +58,68 @@ struct DownloadsScreen: View {
         .listStyle(.insetGrouped)
         .navigationTitle("我的下载")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !manager.records.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(isSelecting ? "取消" : "选择") {
+                        withAnimation {
+                            isSelecting.toggle()
+                            if !isSelecting { selectedIds.removeAll() }
+                        }
+                    }
+                }
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            if isSelecting { selectionBar }
+        }
+        .confirmationDialog(
+            "删除已选的 \(selectedIds.count) 章？",
+            isPresented: $showDeleteConfirm, titleVisibility: .visible
+        ) {
+            Button("删除", role: .destructive) {
+                manager.delete(ids: selectedIds)
+                selectedIds.removeAll()
+                isSelecting = false
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("下载文件会一并删除，删除后无法恢复。正在下载的章节会取消下载。")
+        }
+    }
+
+    private var selectionBar: some View {
+        HStack {
+            Button(selectedIds.count == manager.records.count ? "取消全选" : "全选") {
+                if selectedIds.count == manager.records.count {
+                    selectedIds.removeAll()
+                } else {
+                    selectedIds = Set(manager.records.map(\.id))
+                }
+            }
+            Spacer()
+            Text("已选 \(selectedIds.count) 章")
+                .font(.subheadline).foregroundStyle(.secondary)
+            Spacer()
+            Button("删除", role: .destructive) { showDeleteConfirm = true }
+                .disabled(selectedIds.isEmpty)
+                .fontWeight(.semibold)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .background(.bar)
     }
 
     @ViewBuilder
     private func row(_ record: ChapterDownloadManager.Record) -> some View {
         HStack(spacing: 10) {
+            if isSelecting {
+                Image(systemName: selectedIds.contains(record.id)
+                      ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundStyle(selectedIds.contains(record.id)
+                                     ? Color.accentColor : .secondary)
+            }
             VStack(alignment: .leading, spacing: 3) {
                 Text("第\(record.position + 1)集 \(record.chapterTitle)")
                     .font(.subheadline)
@@ -59,10 +128,11 @@ struct DownloadsScreen: View {
                     .font(.caption)
                     .foregroundStyle(record.state == .failed ? .red : .secondary)
                 if record.state == .downloading {
-                    ProgressView(value: record.progress)
+                    ProgressView(value: record.progress).tint(Color.accentColor)
                 }
             }
             Spacer()
+            if !isSelecting {
             switch record.state {
             case .done:
                 Button {
@@ -70,6 +140,7 @@ struct DownloadsScreen: View {
                 } label: {
                     Image(systemName: "play.circle.fill")
                         .font(.title2)
+                        .foregroundStyle(Color.accentColor)
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("离线播放")
@@ -82,10 +153,19 @@ struct DownloadsScreen: View {
                 Text("\(Int(record.progress * 100))%")
                     .font(.caption).monospacedDigit().foregroundStyle(.secondary)
             }
+            }
         }
         .contentShape(Rectangle())
         .onTapGesture {
-            if record.state == .done { playOffline(record) }
+            if isSelecting {
+                if selectedIds.contains(record.id) {
+                    selectedIds.remove(record.id)
+                } else {
+                    selectedIds.insert(record.id)
+                }
+            } else if record.state == .done {
+                playOffline(record)
+            }
         }
     }
 

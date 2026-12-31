@@ -5,19 +5,18 @@ struct ShelfScreen: View {
     @Query(sort: \FavoriteModel.createdAt, order: .reverse) private var favorites: [FavoriteModel]
     @Query(sort: \HistoryModel.updatedAt, order: .reverse) private var histories: [HistoryModel]
     @Environment(\.appContainer) private var container
+    @Environment(\.openPlayer) private var openPlayer
     @AppStorage("shelf_grid") private var grid = true
     @AppStorage("shelf_by_name") private var byName = false
-    @State private var showManagement = false
     @State private var openedBook: Album?
-    @State private var selectedBooks = Set<String>()
-    @State private var confirmRemoval = false
+    @State private var bookToRemove: FavoriteModel?
     @State private var removed: [RemovedFavorite] = []
     @State private var saving = false
     @State private var saveError = false
-    @Environment(\.dynamicTypeSize) private var dynamicType
+    @State private var playFailed = false
+    @State private var playRequest = UUID()
     private let settings = UserDefaults.standard
 
-    private var selecting: Bool { !selectedBooks.isEmpty }
     private var visibleBooks: [FavoriteModel] {
         guard byName else { return favorites }
         return favorites.sorted { first, second in
@@ -27,111 +26,76 @@ struct ShelfScreen: View {
         }
     }
 
-    private var management: some View {
-        VStack(spacing: 18) {
-            Text("管理").font(.headline)
-            preference("书架排列", first: "列表", second: "宫格", selection: $grid)
-            Divider()
-            preference("书籍排序", first: "时间", second: "名字", selection: $byName)
-        }
-        .padding(.horizontal, 22).padding(.vertical, 24)
-        .presentationDetents(dynamicType.isAccessibilitySize ? [.medium, .large] : [.height(206)])
-        .presentationDragIndicator(.visible)
-    }
-
-    private func preference(_ title: String, first: String, second: String, selection: Binding<Bool>) -> some View {
-        let layout = dynamicType.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
-            : AnyLayout(HStackLayout(spacing: 12))
-        return layout {
-            Text(title).font(.body.weight(.semibold)).frame(maxWidth: .infinity, alignment: .leading)
-            Picker(title, selection: selection) {
-                Text(first).tag(false)
-                Text(second).tag(true)
-            }
-            .labelsHidden().pickerStyle(.segmented)
-            .frame(maxWidth: dynamicType.isAccessibilitySize ? .infinity : 200)
-        }
-    }
-
-    private func clearSelection() {
-        selectedBooks.removeAll()
-    }
-
-    private func toggleSelection(_ key: String) {
-        if !selectedBooks.insert(key).inserted { selectedBooks.remove(key) }
-    }
-
-    private func activate(_ book: FavoriteModel) {
-        if selecting { toggleSelection(book.toAlbum().listeningKey) }
-        else { openedBook = book.toAlbum() }
-    }
-
     private func cell(_ book: FavoriteModel, history: HistoryModel?) -> some View {
         let key = book.toAlbum().listeningKey
-        let checked = selectedBooks.contains(key)
         let count = settings.integer(forKey: "new_" + key)
-        let gesture = LongPressGesture(minimumDuration: 0.45)
-            .exclusively(before: TapGesture())
-            .onEnded { result in
-                switch result {
-                case .first: toggleSelection(key)
-                case .second: activate(book)
+        return Button { openedBook = book.toAlbum() } label: {
+            FavoriteItem(favorite: book, history: history, grid: grid, newCount: count)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button {
+                continueListening(book, history: history)
+            } label: {
+                Label(history == nil ? "播放" : "继续收听", systemImage: "play.fill")
+            }
+            Button {
+                openedBook = book.toAlbum()
+            } label: {
+                Label("查看详情", systemImage: "info.circle")
+            }
+            Divider()
+            Button(role: .destructive) {
+                bookToRemove = book
+            } label: {
+                Label("移出书架", systemImage: "trash")
+            }
+        } preview: {
+            VStack(alignment: .leading, spacing: 8) {
+                CoverImage(url: book.coverUrl, source: book.src)
+                    .aspectRatio(1, contentMode: .fit)
+                Text(book.title).font(.headline).lineLimit(2)
+                if let history {
+                    Text(history.chapterTitle).font(.subheadline)
+                        .foregroundStyle(.secondary).lineLimit(1)
                 }
             }
-        return FavoriteItem(favorite: book, history: history, grid: grid, selecting: selecting,
-                            checked: checked, newCount: count)
-            .contentShape(Rectangle())
-            .gesture(gesture)
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(.isButton)
-            .accessibilityValue(selecting ? (checked ? "已选" : "未选") : "")
-            .accessibilityAction { activate(book) }
-            .accessibilityAction(named: "选择书籍") { toggleSelection(key) }
-            .accessibilityIdentifier("shelf_book_" + key)
+            .padding()
+            .frame(width: 240)
+        }
+        .accessibilityIdentifier("shelf_book_" + key)
     }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                if !selecting {
-                    if !removed.isEmpty {
-                        Button("已从书架删除 \(removed.count) 本，点击撤销") {
-                            Task { await undoRemoval() }
-                        }.padding(.bottom, 6)
-                    }
+                if !removed.isEmpty {
+                    Button("已从书架删除 \(removed.count) 本，点击撤销") {
+                        Task { await undoRemoval() }
+                    }.padding(.bottom, 6)
                 }
                 favoritesContent
             }
             .disabled(saving)
-            .navigationTitle(selecting ? "已选 \(selectedBooks.count) 本" : "")
-            .navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("书架")
+            .navigationBarTitleDisplayMode(.large)
             .navigationDestination(item: $openedBook) { AlbumScreen(album: $0) }
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    if selecting {
-                        Button("取消") { clearSelection() }
-                        Button("删除", role: .destructive) { confirmRemoval = true }.tint(.red)
-                    } else {
-                        Button("管理") { showManagement = true }
+            .alert("移出书架？", isPresented: Binding(
+                get: { bookToRemove != nil },
+                set: { if !$0 { bookToRemove = nil } }
+            )) {
+                Button("取消", role: .cancel) { bookToRemove = nil }
+                Button("移出书架", role: .destructive) {
+                    if let book = bookToRemove {
+                        bookToRemove = nil
+                        Task { await deleteFavorites([book.toAlbum().listeningKey]) }
                     }
                 }
-            }
-            .sheet(isPresented: $showManagement) { management }
-            .alert("从书架删除 \(selectedBooks.count) 本书？", isPresented: $confirmRemoval) {
-                Button("取消", role: .cancel) {}
-                Button("删除", role: .destructive) {
-                    let keys = selectedBooks
-                    clearSelection()
-                    Task { await deleteFavorites(keys) }
-                }
-            } message: { Text("仅移除收藏，保留收听历史。") }
+            } message: { Text("仅移除收藏，收听记录保留。") }
             .alert("书架保存失败，请重试", isPresented: $saveError) { Button("知道了") {} }
-            .onChange(of: favorites.map { $0.toAlbum().listeningKey }) { _, keys in
-                selectedBooks.formIntersection(keys)
-                if selectedBooks.isEmpty { confirmRemoval = false }
-            }
-            .onDisappear { clearSelection() }
+            .alert("暂时无法播放，请稍后重试", isPresented: $playFailed) { Button("知道了") {} }
+            .onDisappear { playRequest = UUID() }
         }
     }
 
@@ -163,15 +127,44 @@ struct ShelfScreen: View {
                     }
                     .padding(.horizontal).padding(.top, 8).padding(.bottom, 108)
                     .frame(maxWidth: .infinity, minHeight: geometry.size.height, alignment: .top)
-                    .background {
-                        // 只有书籍之外的空白接收取消手势，滚动和点击书籍不会触发。
-                        if selecting {
-                            Color.clear.contentShape(Rectangle())
-                                .onTapGesture { clearSelection() }
-                                .accessibilityHidden(true)
-                        }
-                    }
                 }
+            }
+        }
+    }
+
+    /// 长按菜单「继续收听 / 播放」：有历史按历史章与位置续播（与听书历史同口径，
+    /// 拉完整章节队列）；无历史从第一章起播。成功后打开播放器。
+    private func continueListening(_ book: FavoriteModel, history: HistoryModel?) {
+        let request = UUID()
+        playRequest = request
+        let album = book.toAlbum()
+        let router = container?.sourceRouter
+        Task { @MainActor in
+            do {
+                guard let router else { throw HistoryResumePlanner.FetchUnavailableError() }
+                let chapters = try await router.chapters(
+                    src: album.source, albumId: album.albumId, detailPath: album.detailPath)
+                guard request == playRequest, !chapters.isEmpty else {
+                    if request == playRequest { playFailed = true }
+                    return
+                }
+                if let history,
+                   let startIdx = ListeningLibrary.verifiedPosition(
+                       in: chapters, index: history.chapterIdx, title: history.chapterTitle) {
+                    container?.playbackManager.playQueue(
+                        album: album, chapters: chapters,
+                        startArrayPosition: startIdx,
+                        startPosMs: ListeningLibrary.resume(history.positionMs, since: history.updatedAt))
+                } else if history == nil {
+                    container?.playbackManager.playQueue(
+                        album: album, chapters: chapters, startArrayPosition: 0)
+                } else {
+                    playFailed = true
+                    return
+                }
+                openPlayer()
+            } catch {
+                if request == playRequest { playFailed = true }
             }
         }
     }
@@ -195,6 +188,42 @@ struct ShelfScreen: View {
     }
 }
 
+/// 书架管理（原书架页右上角「管理」弹层，移至设置「常用」）：书架排列与书籍排序，
+/// 与书架页共用 shelf_grid / shelf_by_name 两个 AppStorage，改动即时反映到书架。
+struct ShelfManagementScreen: View {
+    @AppStorage("shelf_grid") private var grid = true
+    @AppStorage("shelf_by_name") private var byName = false
+    @Environment(\.dynamicTypeSize) private var dynamicType
+
+    var body: some View {
+        List {
+            Section {
+                preference("书架排列", first: "列表", second: "宫格", selection: $grid)
+                preference("书籍排序", first: "时间", second: "名字", selection: $byName)
+            }
+        }
+        .contentMargins(.bottom, 96, for: .scrollContent) // 迷你播放条底部留白
+        .navigationTitle("书架管理")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func preference(_ title: String, first: String, second: String, selection: Binding<Bool>) -> some View {
+        let layout = dynamicType.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+            : AnyLayout(HStackLayout(spacing: 12))
+        return layout {
+            Text(title).font(.body.weight(.semibold)).frame(maxWidth: .infinity, alignment: .leading)
+            Picker(title, selection: selection) {
+                Text(first).tag(false)
+                Text(second).tag(true)
+            }
+            .labelsHidden().pickerStyle(.segmented)
+            .frame(maxWidth: dynamicType.isAccessibilitySize ? .infinity : 200)
+        }
+        .padding(.vertical, 4)
+    }
+}
+
 private func completedText(_ favorite: FavoriteModel) -> String? {
     let key = favorite.toAlbum().listeningKey
     let total = max(favorite.chapterCount ?? 0, UserDefaults.standard.integer(forKey: "total_" + key))
@@ -207,19 +236,16 @@ private struct FavoriteItem: View {
     let favorite: FavoriteModel
     let history: HistoryModel?
     let grid: Bool
-    let selecting: Bool
-    let checked: Bool
     let newCount: Int
 
     var body: some View {
         if grid {
             VStack(alignment: .leading, spacing: 4) {
-                Color.clear.aspectRatio(1, contentMode: .fit).overlay {
-                    GeometryReader { geo in CoverImage(url: favorite.coverUrl, size: geo.size.width, source: favorite.src) }
-                }
+                CoverImage(url: favorite.coverUrl, source: favorite.src)
+                    .aspectRatio(1, contentMode: .fit)
+                    .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
                 .overlay(alignment: .topTrailing) {
-                    if selecting { indicator.padding(5) }
-                    else if newCount > 0 {
+                    if newCount > 0 {
                         Text("新增 \(newCount) 集").font(.caption2.bold()).foregroundStyle(.white)
                             .padding(5).background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 6))
                             .padding(4)
@@ -237,15 +263,9 @@ private struct FavoriteItem: View {
                     if newCount > 0 { Text("新增 \(newCount) 集").font(.caption).foregroundStyle(Color.accentColor) }
                 }
                 Spacer(minLength: 0)
-                if selecting { indicator }
-                else { Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.tertiary) }
+                Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
             }.padding(.vertical, 8)
         }
-    }
-
-    private var indicator: some View {
-        Image(systemName: checked ? "checkmark.circle.fill" : "circle")
-            .font(.title3).foregroundStyle(Color.accentColor).background(.white, in: Circle())
     }
 
     private var progressCaption: String {

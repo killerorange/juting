@@ -51,9 +51,10 @@ struct ChapterRangeBar: View {
                                 .font(.subheadline.weight(.medium)).monospacedDigit()
                                 .fixedSize()
                                 .padding(.horizontal, 12).padding(.vertical, 8)
-                                .foregroundStyle(active ? Color(uiColor: .systemBackground) : Color.primary)
-                                .background(active ? Color.primary : Color.clear, in: Capsule())
-                                .glassCapsule(interactive: !active, enabled: !active)
+                                .foregroundStyle(active ? Color.white : Color.primary)
+                                // 流畅度：分组胶囊可达二十余颗，逐颗液态玻璃+阴影拖帧；
+                                // 未选改实底灰（同发现页分类胶囊），玻璃只留迷你条/工具行等控件层。
+                                .background(active ? Color.accentColor : Color(.systemGray6), in: Capsule())
                                 .frame(minHeight: 44)
                                 .contentShape(Rectangle())
                         }

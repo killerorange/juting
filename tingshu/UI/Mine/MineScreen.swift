@@ -1,3 +1,5 @@
+import CoreTransferable
+import PhotosUI
 import SwiftUI
 import SwiftData
 import UIKit
@@ -13,8 +15,16 @@ struct MineScreen: View {
     @AppStorage("cacheLastClearedAt") private var cacheLastClearedAt: Double = 0
     // 橘听资料卡：名字可编辑，默认「小橘」
     @AppStorage("profile_name") private var profileName = "小橘"
+    @AppStorage(ProfileSignature.storageKey)
+    private var profileSignature = ProfileSignature.defaultText
     @State private var showEditName = false
     @State private var editingName = ""
+    @State private var showEditSignature = false
+    @State private var editingSignature = ""
+    @State private var avatarStore = ProfileAvatarStore.shared
+    @State private var showAvatarPicker = false
+    @State private var avatarPickerItem: PhotosPickerItem?
+    @State private var showAvatarError = false
     @Query private var favorites: [FavoriteModel]
     @AppStorage("cacheLastFreedBytes") private var cacheLastFreedBytes: Int = 0
 
@@ -27,16 +37,51 @@ struct MineScreen: View {
         return "\(short) (\(build))"
     }
 
+    /// 设置行标签：图标统一系统蓝、文字主色（照橘读设置页 Label 默认蓝图标）。
+    private func settingsLabel(_ title: String, systemImage: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: systemImage)
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 24, alignment: .center)
+            Text(title)
+                .foregroundStyle(Color.primary)
+        }
+    }
+
     var body: some View {
         NavigationStack {
             List {
                 // 橘听：个人资料卡（照橘读）——Logo、名字、标语、四项数据卡。
                 Section {
                     VStack(spacing: 10) {
-                        Image(systemName: "headphones")
-                            .font(.system(size: 54, weight: .medium))
-                            .foregroundStyle(Color.orange)
-                            .padding(.top, 12)
+                        Button {
+                            showAvatarPicker = true
+                        } label: {
+                            ProfileAvatarView(
+                                image: avatarStore.image,
+                                size: 84,
+                                showsCameraBadge: true
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, 12)
+                        .accessibilityLabel("更换头像")
+                        .accessibilityHint("打开相册选择头像，长按可恢复默认头像")
+                        .accessibilityIdentifier("profile_avatar")
+                        .contextMenu {
+                            Button {
+                                showAvatarPicker = true
+                            } label: {
+                                Label("更换头像", systemImage: "photo")
+                            }
+                            if avatarStore.hasCustomAvatar {
+                                Button(role: .destructive) {
+                                    avatarStore.reset()
+                                } label: {
+                                    Label("恢复默认头像", systemImage: "headphones")
+                                }
+                            }
+                        }
                         HStack(spacing: 6) {
                             Text(profileName)
                                 .font(.system(size: 28, weight: .bold))
@@ -51,16 +96,53 @@ struct MineScreen: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel("编辑名字")
                         }
-                        Text("让听书回到你喜欢的样子")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        NavigationLink {
-                            ListeningTrendScreen()
+                        Button {
+                            editingSignature = profileSignature
+                            showEditSignature = true
                         } label: {
+                            HStack(spacing: 5) {
+                                Text(profileSignature)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                                    .lineLimit(2)
+                                Image(systemName: "pencil")
+                                    .font(.caption)
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("编辑签名")
+                        .accessibilityValue(profileSignature)
+                        .accessibilityHint("点按编辑签名，长按可恢复默认签名")
+                        .accessibilityIdentifier("profile_signature")
+                        .contextMenu {
+                            Button {
+                                editingSignature = profileSignature
+                                showEditSignature = true
+                            } label: {
+                                Label("编辑签名", systemImage: "pencil")
+                            }
+                            if profileSignature != ProfileSignature.defaultText {
+                                Button {
+                                    profileSignature = ProfileSignature.defaultText
+                                } label: {
+                                    Label("恢复默认签名", systemImage: "arrow.counterclockwise")
+                                }
+                            }
+                        }
+                        // 照橘读资料卡：隐藏 NavigationLink 叠在数据卡下，
+                        // 整卡可点进收听统计，但不显示列表自带的小三角箭头。
+                        ZStack {
+                            NavigationLink {
+                                ListeningTrendScreen()
+                            } label: { EmptyView() }
+                            .opacity(0)
+
                             DataCardContent(store: container?.listeningTimeStore,
                                             shelfCount: favorites.count)
                         }
-                        .buttonStyle(.plain)
                         .padding(.top, 6)
                     }
                     .frame(maxWidth: .infinity)
@@ -69,24 +151,33 @@ struct MineScreen: View {
                 }
 
                 Section("常用") {
-                    NavigationLink("听书历史") {
+                    NavigationLink {
                         HistoryScreen()
+                    } label: {
+                        settingsLabel("听书历史", systemImage: "clock.arrow.circlepath")
                     }.accessibilityIdentifier("mine_history")
-                    NavigationLink("我的下载") {
+                    NavigationLink {
                         DownloadsScreen()
+                    } label: {
+                        settingsLabel("我的下载", systemImage: "arrow.down.circle")
                     }.accessibilityIdentifier("mine_downloads")
-                    // 橘听：外观模式照橘读——点行直接弹液态玻璃菜单（iOS 26 原生 Menu），
-                    // 不跳子页面；选中带对勾，选择即生效并保存（ThemeStore）。
+                    NavigationLink {
+                        ShelfManagementScreen()
+                    } label: {
+                        settingsLabel("书架管理", systemImage: "books.vertical")
+                    }.accessibilityIdentifier("mine_shelf_management")
+                    // 橘听：外观照橘读——点行直接弹液态玻璃菜单（iOS 26 原生 Menu），
+                    // 不跳子页面；选中带对勾并立即保存，翻色等菜单收起后平滑应用，
+                    // 避免菜单动画中全树翻色卡顿（见 ThemeStore.appliedThemeMode）。
                     Menu {
-                        Picker("外观模式", selection: themeModeBinding) {
+                        Picker("外观", selection: themeModeBinding) {
                             Text("浅色").tag(ThemeStore.MODE_LIGHT)
                             Text("深色").tag(ThemeStore.MODE_DARK)
                             Text("跟随系统").tag(ThemeStore.MODE_FOLLOW_SYSTEM)
                         }
                     } label: {
                         HStack {
-                            Label("外观模式", systemImage: "circle.lefthalf.filled")
-                                .foregroundStyle(Color.primary)
+                            settingsLabel("外观", systemImage: "circle.lefthalf.filled")
                             Spacer()
                             Text(themeModeTitle)
                                 .foregroundStyle(.secondary)
@@ -101,7 +192,7 @@ struct MineScreen: View {
                         showClearCacheConfirm = true
                     } label: {
                         HStack {
-                            Label("清理缓存", systemImage: "trash.circle")
+                            settingsLabel("清理缓存", systemImage: "trash.circle")
                             Spacer()
                             VStack(alignment: .trailing, spacing: 2) {
                                 Text("当前 \(CacheCleaner.format(cacheBytes))")
@@ -122,14 +213,16 @@ struct MineScreen: View {
 
                 Section("关于") {
                     HStack {
-                        Label("橘听", systemImage: "headphones")
+                        settingsLabel("橘听", systemImage: "headphones")
                         Spacer()
                         Text("v\(Self.displayVersion)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    NavigationLink("免责声明") {
+                    NavigationLink {
                         DisclaimerScreen()
+                    } label: {
+                        settingsLabel("免责声明", systemImage: "doc.text")
                     }
                     Text("基于开源项目 tangxl00/tingshu（MIT 协议）改造。")
                         .font(.caption)
@@ -142,6 +235,31 @@ struct MineScreen: View {
                 cacheBytes = CacheCleaner.cacheSizeBytes()
             }
         }
+        .photosPicker(
+            isPresented: $showAvatarPicker,
+            selection: $avatarPickerItem,
+            matching: .images
+        )
+        .onChange(of: avatarPickerItem) { _, item in
+            guard let item else { return }
+            Task { @MainActor in
+                defer { avatarPickerItem = nil }
+                do {
+                    guard let data = try await item.loadTransferable(type: Data.self),
+                          avatarStore.save(imageData: data) else {
+                        showAvatarError = true
+                        return
+                    }
+                } catch {
+                    showAvatarError = true
+                }
+            }
+        }
+        .alert("头像保存失败", isPresented: $showAvatarError) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text("这张图片暂时无法保存，请换一张再试。")
+        }
         .alert("编辑名字", isPresented: $showEditName) {
             TextField("名字", text: $editingName)
             Button("取消", role: .cancel) {}
@@ -149,6 +267,24 @@ struct MineScreen: View {
                 let name = editingName.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !name.isEmpty { profileName = name }
             }
+        }
+        .alert("编辑签名", isPresented: $showEditSignature) {
+            TextField("签名", text: $editingSignature)
+            Button("取消", role: .cancel) {}
+            if profileSignature != ProfileSignature.defaultText {
+                Button("恢复默认") {
+                    profileSignature = ProfileSignature.defaultText
+                }
+            }
+            Button("保存") {
+                let signature = editingSignature
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                profileSignature = signature.isEmpty
+                    ? ProfileSignature.defaultText
+                    : String(signature.prefix(40))
+            }
+        } message: {
+            Text("最多 40 个字，留空将恢复默认签名。")
         }
         // v2.0.5：缓存清理确认 + 结果提示
         .alert("清理缓存", isPresented: $showClearCacheConfirm) {
@@ -171,7 +307,7 @@ struct MineScreen: View {
         }
     }
 
-    /// 外观模式菜单当前值（读 ThemeStore，@Observable 驱动行右侧文字即时更新）。
+    /// 外观菜单当前值（读 ThemeStore，@Observable 驱动行右侧文字即时更新）。
     private var themeMode: Int {
         container?.themeStore.themeMode ?? ThemeStore.MODE_FOLLOW_SYSTEM
     }
@@ -184,7 +320,7 @@ struct MineScreen: View {
         }
     }
 
-    /// 菜单内 Picker 绑定：选择即写入 ThemeStore（保存 + 根视图 preferredColorScheme 生效）。
+    /// 菜单内 Picker 绑定：选择即写入 ThemeStore 保存，根视图翻色延迟到菜单收起后。
     private var themeModeBinding: Binding<Int> {
         Binding(
             get: { themeMode },

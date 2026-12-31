@@ -7,24 +7,21 @@ struct BookGrid<Content: View>: View {
 
     var body: some View {
         let count = type.isAccessibilitySize ? 2 : (width == .regular ? 5 : 3)
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top),
-                                 count: count), spacing: 16) {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 16, alignment: .top),
+                                 count: count), spacing: 20) {
             content()
         }.buttonStyle(.plain)
     }
 }
 
-struct BookTile: View {
+struct BookTile: View, Equatable {
     let book: Album
     var showSource = false
     var rank: Int? = nil
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Color.clear.aspectRatio(1, contentMode: .fit).overlay {
-                GeometryReader { geo in
-                    CoverImage(url: book.coverUrl, size: geo.size.width, source: book.source)
-                }
-            }
+            CoverImage(url: book.coverUrl, source: book.source)
+                .aspectRatio(1, contentMode: .fit)
             .overlay(alignment: .topLeading) {
                 if let rank {
                     Text("\(rank)").font(.caption.bold()).foregroundStyle(.white)

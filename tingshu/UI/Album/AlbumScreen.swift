@@ -24,6 +24,9 @@ struct AlbumScreen: View {
     @State private var resumePlan: OpenResumePlan?
     /// UI 增强：章节目录正序/倒序（仅展示顺序，不改变播放队列与 chapterIdx 口径）
     @State private var chaptersReversed = false
+    /// 多选下载：选择模式开关 + 已选章节的数组位置（跨分组保留，位置口径与下载队列一致）
+    @State private var isSelectingForDownload = false
+    @State private var selectedPositions: Set<Int> = []
     @State private var expandedIntro = false
     @State private var rangeStart: Int?
     @State private var selectedGroup = 0
@@ -109,7 +112,7 @@ struct AlbumScreen: View {
                         startPlayback(plan.chapter)
                     } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "play.circle.fill")
+                            Image(systemName: "play.circle.fill").foregroundStyle(Color.accentColor)
                             Text("继续收听：\(plan.chapter.title) · \(progressText(plan))")
                                 .lineLimit(1)
                         }
@@ -140,50 +143,80 @@ struct AlbumScreen: View {
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     // UI 增强：目录头「已听 N / 共 M 章」+ 正序/倒序切换（abts 同款交互）
-                    HStack(spacing: 8) {
-                        Text("目录（\(chapters.count) 章）")
-                            .font(.subheadline.weight(.semibold))
-                        if !completed.isEmpty {
-                            Text("已听完 \(completed.count)").font(.caption).foregroundStyle(Color.accentColor)
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("目录（\(chapters.count) 章）")
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                            if !completed.isEmpty {
+                                Text("已听完 \(completed.count)")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.accentColor)
+                                    .lineLimit(1)
+                            }
                         }
-                        Spacer()
+                        .layoutPriority(1)
+                        Spacer(minLength: 0)
+                        Button(isSelectingForDownload ? "取消" : "选择") {
+                            if isSelectingForDownload {
+                                exitDownloadSelection()
+                            } else {
+                                withAnimation(.easeInOut(duration: 0.25)) {
+                                    isSelectingForDownload = true
+                                }
+                            }
+                        }
+                        .font(.subheadline)
+                        .accessibilityIdentifier("album_download_select_toggle")
+                        if !isSelectingForDownload {
                         if let index = chapters.firstIndex(where: isCurrentChapter) {
                             Button {
                                 selectedGroup = ChapterRanges.group(of: index, total: chapters.count)
                                 let id = chapters[index].chapterId
                                 DispatchQueue.main.async { proxy.scrollTo(id, anchor: .center) }
                             } label: {
-                                Text("定位当前章").font(.caption)
-                                    .padding(.horizontal, 10).padding(.vertical, 6)
-                                    .glassCapsule(interactive: true)
+                                Image(systemName: "scope")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(Color.accentColor)
+                                    .frame(width: 40, height: 40)
+                                    .glassSurface(in: Circle(), interactive: true)
+                                    .contentShape(Circle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("定位当前章")
                         }
                         Button {
                             ChapterDownloadManager.shared.enqueueBatch(
                                 album: album,
                                 chapters: displayedChapters.map { ($0.chapter, $0.position) })
                         } label: {
-                            Label("下载本组", systemImage: "arrow.down.circle")
-                                .font(.caption)
-                                .padding(.horizontal, 10).padding(.vertical, 6)
-                                .glassCapsule(interactive: true)
+                            Image(systemName: "tray.and.arrow.down")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(Color.accentColor)
+                                .frame(width: 40, height: 40)
+                                .glassSurface(in: Circle(), interactive: true)
+                                .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("下载本组")
                         .accessibilityIdentifier("album_download_group")
                         Button {
                             chaptersReversed.toggle()
                             selectedGroup = chaptersReversed
                                 ? ChapterRanges.group(of: chapters.count - 1, total: chapters.count) : 0
                         } label: {
-                            Label(chaptersReversed ? "倒序" : "正序",
-                                  systemImage: chaptersReversed ? "arrow.down" : "arrow.up")
-                                .font(.caption)
-                                .padding(.horizontal, 10).padding(.vertical, 6)
-                                .glassCapsule(interactive: true)
+                            Image(systemName: chaptersReversed ? "arrow.down" : "arrow.up")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(Color.accentColor)
+                                .frame(width: 40, height: 40)
+                                .glassSurface(in: Circle(), interactive: true)
+                                .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(chaptersReversed ? "倒序" : "正序")
                         .accessibilityIdentifier("album_chapter_order_toggle")
+                        }
                     }
                     if ChapterRanges.enabled(chapters.count) {
                         ChapterRangeBar(total: chapters.count, selected: selectedGroup,
@@ -196,9 +229,18 @@ struct AlbumScreen: View {
                         let ch = row.chapter
                         HStack(spacing: 4) {
                         Button {
-                            startPlayback(ch)
+                            if isSelectingForDownload {
+                                toggleDownloadSelection(row)
+                            } else {
+                                startPlayback(ch)
+                            }
                         } label: {
                             HStack {
+                                if isSelectingForDownload {
+                                    Image(systemName: selectionIcon(ch, position: row.position))
+                                        .foregroundStyle(selectionIconColor(ch, position: row.position))
+                                        .frame(width: 24)
+                                }
                                 // UI 增强：标题自带序号时不重复编号（avoid "0. P1 绪论"）
                                 if chapterTitleHasOwnIndex(ch.title) {
                                     Circle().fill(Color.secondary.opacity(isChapterListened(ch) ? 0.25 : 0.5))
@@ -232,9 +274,25 @@ struct AlbumScreen: View {
                             .contentShape(Rectangle())
                         }
                         .foregroundStyle(isCurrentChapter(ch) ? Color.accentColor : (isChapterListened(ch) ? Color.secondary : Color.primary))
-                        downloadButton(ch, position: row.position)
+                        if isSelectingForDownload {
+                            if let label = selectionStatusLabel(ch) {
+                                Text(label).font(.caption2).foregroundStyle(.secondary)
+                            }
+                        } else {
+                            downloadButton(ch, position: row.position)
+                        }
                         }
                         .contextMenu {
+                            if !isSelectingForDownload {
+                                Button("选择章节下载") {
+                                    withAnimation(.easeInOut(duration: 0.25)) {
+                                        isSelectingForDownload = true
+                                    }
+                                    if isDownloadSelectable(ch) {
+                                        selectedPositions.insert(row.position)
+                                    }
+                                }
+                            }
                             if let rec = ChapterDownloadManager.shared.record(
                                 src: album.source, albumId: album.albumId, chapterIdx: ch.index),
                                rec.state == .done {
@@ -298,7 +356,15 @@ struct AlbumScreen: View {
             }
         }
         .listStyle(.insetGrouped)
-        .contentMargins(.bottom, 96, for: .scrollContent) // 迷你播放条上移后底部留白，末章不被挡
+        // 迷你播放条上移后底部留白，末章不被挡；选择模式再让出操作条高度
+        .contentMargins(.bottom, isSelectingForDownload ? 190 : 96, for: .scrollContent)
+        .overlay(alignment: .bottom) {
+            if isSelectingForDownload {
+                downloadSelectionBar
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: isSelectingForDownload)
         .navigationTitle(album.title)
         .navigationBarTitleDisplayMode(.large)
         // v2.2.5：章节加载改非结构化 Task——`.task` 会随视图重渲染/滚动取消，
@@ -500,12 +566,130 @@ struct AlbumScreen: View {
             startPosMs: resumeMs)
     }
 
-    /// 章节行下载状态按钮：未下载=下载图标，排队/下载中=进度圈，已下载=对勾，失败=重试。
-    @ViewBuilder
+    // MARK: - 多选下载
+
+    /// 已下载 / 排队 / 下载中的章节不可再选；未下载与失败（重试）可选。
+    private func isDownloadSelectable(_ ch: Chapter) -> Bool {
+        switch ChapterDownloadManager.shared.record(
+            src: album.source, albumId: album.albumId, chapterIdx: ch.index)?.state {
+        case .done, .pending, .downloading: return false
+        case .failed, nil: return true
+        }
+    }
+
+    private func selectionIcon(_ ch: Chapter, position: Int) -> String {
+        if !isDownloadSelectable(ch) || selectedPositions.contains(position) {
+            return "checkmark.circle.fill"
+        }
+        return "circle"
+    }
+
+    private func selectionIconColor(_ ch: Chapter, position: Int) -> Color {
+        selectedPositions.contains(position) ? Color.accentColor : Color.secondary
+    }
+
+    private func selectionStatusLabel(_ ch: Chapter) -> String? {
+        switch ChapterDownloadManager.shared.record(
+            src: album.source, albumId: album.albumId, chapterIdx: ch.index)?.state {
+        case .done: return "已下载"
+        case .pending, .downloading: return "下载中"
+        case .failed, nil: return nil
+        }
+    }
+
+    private func toggleDownloadSelection(_ row: DirectoryRow) {
+        guard isDownloadSelectable(row.chapter) else { return }
+        if selectedPositions.contains(row.position) {
+            selectedPositions.remove(row.position)
+        } else {
+            selectedPositions.insert(row.position)
+        }
+    }
+
+    private var selectableDisplayedPositions: [Int] {
+        displayedChapters.filter { isDownloadSelectable($0.chapter) }.map(\.position)
+    }
+
+    private var allDisplayedSelected: Bool {
+        let selectable = selectableDisplayedPositions
+        return !selectable.isEmpty && selectable.allSatisfy { selectedPositions.contains($0) }
+    }
+
+    private func exitDownloadSelection() {
+        withAnimation(.easeInOut(duration: 0.25)) {
+            isSelectingForDownload = false
+        }
+        // 等操作条滑出动画结束再清计数，避免「已选 N」在动画中跳变 0；
+        // 若期间重新进入选择模式则不清（新一轮选择已开始）。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            if !isSelectingForDownload { selectedPositions = [] }
+        }
+    }
+
+    private func downloadSelectedChapters() {
+        let items = selectedPositions.sorted()
+            .filter { chapters.indices.contains($0) }
+            .map { (chapter: chapters[$0], position: $0) }
+        ChapterDownloadManager.shared.enqueueBatch(album: album, chapters: items)
+        exitDownloadSelection()
+    }
+
+    /// 迷你播放条是否在显示（决定操作条浮多高才不与它重叠）。
+    private var hasMiniPlayer: Bool {
+        !(container?.playbackManager.currentAlbumTitle.isEmpty ?? true)
+    }
+
+    /// 选择模式底部玻璃操作条：全选本组 / 已选计数 / 下载。
+    private var downloadSelectionBar: some View {
+        HStack(spacing: 16) {
+            Button(allDisplayedSelected ? "取消全选" : "全选本组") {
+                if allDisplayedSelected {
+                    selectedPositions.subtract(selectableDisplayedPositions)
+                } else {
+                    selectedPositions.formUnion(selectableDisplayedPositions)
+                }
+            }
+            .accessibilityIdentifier("album_download_select_all")
+            Spacer()
+            Text("已选 \(selectedPositions.count) 章")
+                .foregroundStyle(.secondary)
+            Button {
+                downloadSelectedChapters()
+            } label: {
+                Text("下载").fontWeight(.semibold)
+            }
+            .disabled(selectedPositions.isEmpty)
+            .accessibilityIdentifier("album_download_selected")
+        }
+        .font(.subheadline)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+        .glassCapsule()
+        .padding(.horizontal, 16)
+        // 浮在迷你播放条上方；无播放条时浮在底栏上方
+        .padding(.bottom, hasMiniPlayer ? 146 : 92)
+    }
+
+    /// 章节行下载状态按钮：拆独立子视图隔离 records 读取，
+    /// 下载进度变化只重绘按钮本身，不牵连整张章节表。
     private func downloadButton(_ ch: Chapter, position: Int) -> some View {
+        ChapterDownloadButton(album: album, chapter: ch, position: position)
+    }
+
+    private func formatDuration(_ sec: Int) -> String {
+        String(format: "%d:%02d", sec / 60, sec % 60)
+    }
+}
+
+/// 章节下载状态按钮（未下载=下载图标，排队/下载中=进度圈，已下载=对勾，失败=重试）。
+private struct ChapterDownloadButton: View {
+    let album: Album
+    let chapter: Chapter
+    let position: Int
+    var body: some View {
         let manager = ChapterDownloadManager.shared
         let record = manager.record(src: album.source, albumId: album.albumId,
-                                    chapterIdx: ch.index)
+                                    chapterIdx: chapter.index)
         switch record?.state {
         case .done:
             Image(systemName: "checkmark.circle.fill")
@@ -527,7 +711,7 @@ struct AlbumScreen: View {
             .accessibilityLabel("下载失败，点按重试")
         case nil:
             Button {
-                manager.enqueue(album: album, chapter: ch, position: position)
+                manager.enqueue(album: album, chapter: chapter, position: position)
             } label: {
                 Image(systemName: "arrow.down.circle")
                     .foregroundStyle(.secondary)
@@ -535,9 +719,5 @@ struct AlbumScreen: View {
             .buttonStyle(.borderless)
             .accessibilityLabel("下载本章")
         }
-    }
-
-    private func formatDuration(_ sec: Int) -> String {
-        String(format: "%d:%02d", sec / 60, sec % 60)
     }
 }

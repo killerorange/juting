@@ -5,14 +5,15 @@ import UIKit
 /// 替代 AsyncImage 默认无磁盘缓存的行为。
 struct CoverImage: View {
     let url: String?
-    let size: CGFloat
+    /// nil = 填满容器（网格格子用 aspectRatio 定形，避免每格 GeometryReader）。
+    let size: CGFloat?
     /// build 20 必修 1：封面所属专辑的音源（防盗链 Referer 按源取值；nil 走旧全局查找）。
     var source: String? = nil
 
     private let tint: Binding<Color>?
     @State private var image: UIImage?
 
-    init(url: String?, size: CGFloat, source: String? = nil, tint: Binding<Color>? = nil) {
+    init(url: String?, size: CGFloat? = nil, source: String? = nil, tint: Binding<Color>? = nil) {
         self.tint = tint
         self.url = url
         self.size = size
@@ -35,7 +36,7 @@ struct CoverImage: View {
                 Image(systemName: "book.closed")
                     .resizable()
                     .aspectRatio(contentMode: .fit)
-                    .padding(size * 0.2)
+                    .padding((size ?? 100) * 0.2)
                     .foregroundStyle(.secondary)
             }
         }

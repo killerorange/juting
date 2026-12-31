@@ -51,7 +51,7 @@ struct SearchScreen: View {
                 NavigationLink {
                     AlbumScreen(album: album)
                 } label: {
-                    AlbumRow(album: album)
+                    AlbumRow(album: album).equatable()
                 }
             }
         }

@@ -20,10 +20,10 @@ struct DotProgress: View {
                     .fill(Color(.systemGray3))
                     .frame(width: max(0, min(w, w * min(1, max(0, buffered)))), height: 4)
                 Capsule()
-                    .fill(Color.primary)
+                    .fill(Color.accentColor)
                     .frame(width: max(0, min(w, w * (dragging ? dragValue : value))), height: 4)
                 Circle()
-                    .fill(Color.primary)
+                    .fill(Color.accentColor)
                     .overlay { Circle().stroke(Color(.systemBackground), lineWidth: 2) }
                     .shadow(color: Color.black.opacity(0.18), radius: 3, y: 1)
                     .frame(width: 16, height: 16)

@@ -94,6 +94,10 @@ final class ChapterDownloadManager {
                 position: position, relativePath: nil, state: .pending,
                 progress: 0, fileSize: 0, errorMessage: nil))
         }
+        // 入队即建书名文件夹：文件 App 里立刻能找到橘听/书名位置，
+        // 不必等首章下载完成文件夹才出现（用户反馈找不到）。
+        try? FileManager.default.createDirectory(
+            at: Self.bookFolder(album: album), withIntermediateDirectories: true)
         saveRecords()
         processNext()
     }
@@ -138,6 +142,38 @@ final class ChapterDownloadManager {
         processNext()
     }
 
+    /// 批量删除：正在下载的先取消任务，文件与记录一并删，
+    /// 涉及的书名文件夹删空后清理，最后只推进一次队列。
+    func delete(ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        if let activeId, ids.contains(activeId) {
+            activeTask?.cancel()
+            activeTask = nil
+            self.activeId = nil
+            activeToken = nil
+        }
+        var folders: Set<URL> = []
+        for record in records where ids.contains(record.id) {
+            if let rel = record.relativePath {
+                let url = Self.documentsDirectory.appendingPathComponent(rel)
+                try? FileManager.default.removeItem(at: url)
+                folders.insert(url.deletingLastPathComponent())
+            } else {
+                folders.insert(Self.bookFolder(album: record.album))
+            }
+        }
+        records.removeAll { ids.contains($0.id) }
+        for folder in folders {
+            if let contents = try? FileManager.default.contentsOfDirectory(atPath: folder.path),
+               contents.isEmpty {
+                try? FileManager.default.removeItem(at: folder)
+            }
+        }
+        rebuildIndex()
+        saveRecords()
+        processNext()
+    }
+
     // MARK: - 队列
 
     private func processNext() {
@@ -171,6 +207,9 @@ final class ChapterDownloadManager {
     fileprivate func updateProgress(id: String, token: UUID, fraction: Double) {
         guard activeId == id, activeToken == token,
               let i = records.firstIndex(where: { $0.id == id }) else { return }
+        // 节流：didWriteData 回调很密，records 每次变更都会牵连详情页章节表与
+        // 我的下载整页重绘；进度变化不足 2% 不写（完成态由 finish 置 1）。
+        guard fraction >= 1 || abs(fraction - records[i].progress) >= 0.02 else { return }
         records[i].progress = fraction
     }
 
@@ -207,10 +246,7 @@ final class ChapterDownloadManager {
     fileprivate func destinationURL(for id: String, token: UUID, suggestedExtension ext: String) -> URL? {
         guard activeId == id, activeToken == token,
               let record = records.first(where: { $0.id == id }) else { return nil }
-        // 文件夹带 albumId 防同名专辑路径碰撞覆盖
-        let folder = Self.documentsDirectory
-            .appendingPathComponent(Self.sanitized(record.album.title) + " (\(record.album.albumId))",
-                                    isDirectory: true)
+        let folder = Self.bookFolder(album: record.album)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let name = String(format: "第%03d集 %@", record.position + 1,
                           Self.sanitized(record.chapterTitle))
@@ -218,6 +254,12 @@ final class ChapterDownloadManager {
     }
 
     // MARK: - 持久化
+
+    /// 书名文件夹（带 albumId 防同名专辑路径碰撞覆盖）。
+    nonisolated static func bookFolder(album: Album) -> URL {
+        documentsDirectory.appendingPathComponent(
+            sanitized(album.title) + " (\(album.albumId))", isDirectory: true)
+    }
 
     nonisolated private static var documentsDirectory: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -268,7 +310,7 @@ final class ChapterDownloadManager {
             ? String(url.path.dropFirst(base.count + 1)) : url.lastPathComponent
     }
 
-    static func sanitized(_ name: String) -> String {
+    nonisolated static func sanitized(_ name: String) -> String {
         let cleaned = name
             .replacingOccurrences(of: "[/\\\\:*?\"<>|]", with: " ",
                                   options: .regularExpression)

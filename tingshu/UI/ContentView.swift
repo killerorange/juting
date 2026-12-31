@@ -6,14 +6,13 @@ import UIKit
 /// 书架 = 收藏书籍；发现 = 榜单/评书/小说分段浏览；搜索圆圈 = 独立搜索页；
 /// 设置 = 听书历史、外观、缓存与关于。
 /// 液态玻璃只用控件层：iOS 26 原生 TabView 底栏 + 迷你播放条材质，
-/// 正文区保持简约，橙色单一强调。
+/// 正文区保持简约，白蓝基调（系统蓝强调，橙只留图标/默认头像）。
+/// 无启动页：冷启动直接进书架，预热与恢复会话都在后台跑，不阻塞首屏。
 struct ContentView: View {
     @State private var selectedTab = 0
     @State private var showPlayer = false
     @Environment(\.appContainer) private var container
     @State private var didRestoreOnLaunch = false
-    @State private var showSplash = true
-    @State private var preloadReady = false
 
     var body: some View {
         ZStack {
@@ -38,24 +37,21 @@ struct ContentView: View {
                     )
                 }
             }
-            .tint(.primary) // 苹果原生风格：底栏选中黑/白
+            .tint(Color.accentColor) // 白蓝基调：底栏选中/链接/segmented 统一系统蓝
 
             VStack {
                 Spacer()
-                MiniPlayerBar(onTap: { showPlayer = true })
-                    // iOS 26 浮动底栏上方留呼吸间距，避免与底栏重叠；
-                    // 搜索 Tab 底部原生搜索框展开时再抬高一档，不挡搜索框。
-                    .padding(.bottom, selectedTab == 3 ? 128 : 72)
-                    .animation(.easeInOut(duration: 0.25), value: selectedTab)
+                // 搜索 Tab 隐藏迷你播放条：此前抬高到搜索框上方会挡结果列表；
+                // 隐藏只是不显示，播放不中断，离开搜索 Tab 恢复。
+                if selectedTab != 3 {
+                    MiniPlayerBar(onTap: { showPlayer = true })
+                        // iOS 26 浮动底栏上方留呼吸间距，避免与底栏重叠。
+                        .padding(.bottom, 72)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
+            .animation(.easeInOut(duration: 0.25), value: selectedTab)
             .ignoresSafeArea(.keyboard)
-
-            if showSplash {
-                SplashView(onDone: {
-                    withAnimation { showSplash = false }
-                }, isReady: $preloadReady)
-                .zIndex(200)
-            }
         }
         .sheet(isPresented: $showPlayer) {
             PlayerScreen()
@@ -81,12 +77,8 @@ struct ContentView: View {
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
                let container {
                 container.shelfUpdates.startIfNeeded(container: container)
-                Task {
-                    await LaunchPreloader.run(container: container)
-                    await MainActor.run { preloadReady = true }
-                }
-            } else {
-                await MainActor.run { preloadReady = true }
+                // 后台预热发现页，不阻塞首屏、无就绪信号等待。
+                Task { await LaunchPreloader.run(container: container) }
             }
             guard !didRestoreOnLaunch else { return }
             didRestoreOnLaunch = true

@@ -34,9 +34,8 @@ struct MiniPlayerBar: View {
                             Text(pm?.currentAlbumTitle.isEmpty == false ? pm!.currentAlbumTitle : "正在播放")
                                 .font(.subheadline)
                                 .lineLimit(1)
-                            if let pm, pm.durationMs > 0 {
-                                ProgressView(value: max(0, min(1, Double(pm.currentPositionMs)/Double(pm.durationMs))))
-                                    .tint(.primary)
+                            if let pm {
+                                MiniProgressView(pm: pm)
                             }
                             Text(pm?.currentChapterTitle.isEmpty == false ? pm!.currentChapterTitle : "")
                                 .font(.caption)
@@ -54,9 +53,9 @@ struct MiniPlayerBar: View {
                     }) {
                         Image(systemName: pm?.playbackError != nil ? "arrow.clockwise" : (pm?.isPlaying ?? false) ? "pause.fill" : "play.fill")
                             .font(.title3)
-                            .foregroundStyle(Color(.systemBackground))
+                            .foregroundStyle(Color.white)
                             .frame(width: 40, height: 40)
-                            .background(Color.primary)
+                            .background(Color.accentColor)
                             .clipShape(Circle())
                     }
                     .buttonStyle(.plain)
@@ -88,9 +87,20 @@ struct MiniPlayerBar: View {
                     }
                 }
                 .glassCard(cornerRadius: 22)
-                .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
                 .padding(.horizontal, 12)
             }
+        }
+    }
+}
+
+/// 进度条隔离子视图：currentPositionMs 每秒跳动，只重绘这一小条，
+/// 不牵连迷你条整条液态玻璃与封面重绘（此前整条 body 每秒重算）。
+private struct MiniProgressView: View {
+    let pm: PlaybackManager
+    var body: some View {
+        if pm.durationMs > 0 {
+            ProgressView(value: max(0, min(1, Double(pm.currentPositionMs) / Double(pm.durationMs))))
+                .tint(Color.accentColor)
         }
     }
 }

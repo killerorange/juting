@@ -12,6 +12,9 @@ struct TingYouApp: App {
         // UIKit recognizer（cancelsTouchesInView=false 不吞事件，List 行导航
         // 照常激活），替代 b43/b44 的五处局部手势挂载。
         GlobalKeyboardDismiss.installOnce()
+        // 确保 Documents 非空，文件 App「我的 iPhone」里能看到橘听文件夹
+        // （空 Documents 时系统可能不显示该 App 的文件夹）。
+        Self.ensureDocumentsPlaceholder()
         // v2.0.10：刷新主屏/锁屏快捷入口
         HomeShortcuts.refresh(lastAlbumTitle: nil)
     }
@@ -20,13 +23,29 @@ struct TingYouApp: App {
         WindowGroup {
             ContentView()
                 .environment(container)
-                // Bug 3 修复：外观模式此前只存不用（全工程无 .preferredColorScheme）。
-                // 读取 @Observable ThemeStore.themeMode → 切换即时生效（无需重启）。
+                // Bug 3 修复：外观此前只存不用（全工程无 .preferredColorScheme）。
+                // 根视图读 appliedThemeMode：菜单点选先保存，菜单收起后才翻色，
+                // 避免收起动画中全树重绘+液态玻璃重算造成卡顿/残影/黑块。
                 .preferredColorScheme(
-                    ThemeStore.colorScheme(for: container.themeStore.themeMode)
+                    ThemeStore.colorScheme(for: container.themeStore.appliedThemeMode)
                 )
         }
         .modelContainer(container.modelContainer)
+    }
+}
+
+extension TingYouApp {
+    /// Documents 为空时写一份下载说明占位，让文件 App 显示橘听文件夹；
+    /// 已有任何文件（下载/说明）则不打扰，用户删掉说明也不会反复生成
+    /// （下载文件夹在时 Documents 非空）。
+    static func ensureDocumentsPlaceholder() {
+        let fm = FileManager.default
+        guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first,
+              let contents = try? fm.contentsOfDirectory(atPath: docs.path),
+              contents.isEmpty else { return }
+        let note = docs.appendingPathComponent("下载说明.txt")
+        let text = "在橘听里下载的章节会保存在这里，按书名分文件夹。\n"
+        try? text.write(to: note, atomically: true, encoding: .utf8)
     }
 }
 

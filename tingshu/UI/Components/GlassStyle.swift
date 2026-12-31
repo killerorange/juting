@@ -22,14 +22,14 @@ extension View {
                 .overlay {
                     shape.stroke(Color.primary.opacity(0.14), lineWidth: 0.75)
                 }
-                .shadow(color: Color.black.opacity(0.14), radius: 14, y: 5)
+                .shadow(color: Color.black.opacity(0.10), radius: 8, y: 3)
         } else {
             self
                 .background(.ultraThinMaterial, in: shape)
                 .overlay {
                     shape.stroke(Color.primary.opacity(0.14), lineWidth: 0.75)
                 }
-                .shadow(color: Color.black.opacity(0.14), radius: 14, y: 5)
+                .shadow(color: Color.black.opacity(0.10), radius: 8, y: 3)
         }
     }
 
