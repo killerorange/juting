@@ -286,7 +286,8 @@ struct PlayerScreen: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button { toggleFavorite() } label: {
                         Image(systemName: isFavorite ? "heart.fill" : "heart")
-                            .foregroundStyle(isFavorite ? Color.pink : Color.secondary)
+                            // 与详情页爱心统一：实心 accent 蓝、空心 secondary。
+                            .foregroundStyle(isFavorite ? Color.accentColor : Color.secondary)
                     }.accessibilityLabel(isFavorite ? "取消收藏" : "收藏")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
