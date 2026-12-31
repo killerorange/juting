@@ -59,28 +59,38 @@ final class JutingAutoUITests: XCTestCase {
         let miniChapter = app.staticTexts["第3章 种子章节"].firstMatch
         XCTAssertTrue(miniChapter.waitForExistence(timeout: 5), "迷你播放条未出现")
         miniChapter.tap()
-        let playerHeart = app.buttons["取消收藏"]
-        XCTAssertTrue(playerHeart.waitForExistence(timeout: 10),
-                      "播放页爱心应与详情同步为已收藏")
-        screenshot("04-player-heart-on")
-        playerHeart.tap()
-        XCTAssertTrue(app.buttons["收藏"].waitForExistence(timeout: 5),
-                      "播放页点爱心应切未收藏")
-        app.buttons["收藏"].tap()
-        XCTAssertTrue(app.buttons["取消收藏"].waitForExistence(timeout: 5))
+        // v1.3.0 Coda 版式：播放页星星（实心=在书架）与详情同步
+        let playerStar = element("player_star")
+        XCTAssertTrue(playerStar.waitForExistence(timeout: 10),
+                      "播放页星星未出现")
+        XCTAssertEqual(playerStar.label, "移出书架", "星星应与详情同步为在书架")
+        screenshot("04-player-cover")
+        playerStar.tap()
+        XCTAssertTrue(app.buttons["加入书架"].waitForExistence(timeout: 5),
+                      "播放页点星星应切未加入态")
+        app.buttons["加入书架"].tap()
+        XCTAssertTrue(app.buttons["移出书架"].waitForExistence(timeout: 5))
 
-        // 文稿模式：种子文稿自动显示，当前句（152 秒处第 3 句）可见；
-        // 点句跳转后文稿仍在（seek 不关卡）。
+        // 文稿页：点底行「文稿」切三行文稿，当前句（152 秒处第 3 句）可见；
+        // 点上一句跳转后文稿仍在（seek 不关卡）。
+        element("player_transcript").tap()
         XCTAssertTrue(element("transcript_card").waitForExistence(timeout: 5),
-                      "文稿卡未自动显示")
+                      "文稿页未显示")
         let currentSentence = element("transcript_sentence_2")
         XCTAssertTrue(currentSentence.waitForExistence(timeout: 5),
                       "文稿当前句未出现")
         screenshot("05-transcript")
-        element("transcript_sentence_0").tap()
+        element("transcript_sentence_1").tap()
         XCTAssertTrue(element("transcript_card").waitForExistence(timeout: 5),
                       "点句跳转后文稿卡应保留")
-        app.buttons["完成"].tap()
+        // 点小封面收起播放页回书架
+        element("player_collapse_cover").tap()
+        XCTAssertTrue(seedBook.waitForExistence(timeout: 10), "收起播放页失败")
+        // v1.3.0 迷你播放栏：上一章/暂停/下一章钮与细进度线
+        XCTAssertTrue(element("mini_previous_chapter").waitForExistence(timeout: 5),
+                      "迷你栏上一章钮未出现")
+        XCTAssertTrue(element("mini_next_chapter").exists, "迷你栏下一章钮未出现")
+        screenshot("05b-mini-player")
 
         // 4) 发现页（只断言页面骨架，不等实时榜单数据）
         app.tabBars.buttons["发现"].tap()
