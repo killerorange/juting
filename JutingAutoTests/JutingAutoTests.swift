@@ -332,7 +332,8 @@ final class JutingAutoTests: XCTestCase {
                      "不同章不得串文稿")
         // 源名带路径字符时文件名必须安全化，不越界写文件。
         let evil = store.fileURL(forKey: "../evil|1|2")
-        XCTAssertEqual(evil.deletingLastPathComponent(), dir)
+        XCTAssertEqual(evil.deletingLastPathComponent().standardizedFileURL.path,
+                       dir.standardizedFileURL.path)
         store.delete(key: doc.key)
         XCTAssertNil(store.load(key: doc.key), "删下载连带删文稿后不得残留")
     }
