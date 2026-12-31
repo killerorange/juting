@@ -76,7 +76,27 @@ final class JutingAutoUITests: XCTestCase {
                       "发现页未出现")
         screenshot("05-discover")
 
-        // 4) 搜索圆圈：点底栏右侧搜索入口进搜索页
+        // 4) 设置页资料卡 → 收听统计
+        // 顺序注意：搜索放最后。iOS 26 点搜索圆圈后底栏形变成搜索框，
+        // 其余 Tab 钮命中点移出屏幕（构建 #43 实测 {-1,-1} 点不到），
+        // 先测设置再进搜索，避免依赖系统取消形变的退出路径。
+        XCTAssertTrue(app.tabBars.buttons["设置"].waitForExistence(timeout: 10))
+        app.tabBars.buttons["设置"].tap()
+        XCTAssertTrue(element("profile_avatar").waitForExistence(timeout: 10),
+                      "设置资料卡未出现")
+        XCTAssertTrue(app.staticTexts["收听时长"].exists)
+        screenshot("06-settings-profile")
+        app.staticTexts["收听时长"].tap()
+        XCTAssertTrue(app.navigationBars["收听统计"].waitForExistence(timeout: 10),
+                      "收听统计页未出现")
+        XCTAssertTrue(app.staticTexts["单书排行"].waitForExistence(timeout: 5),
+                      "统计页种子排行未出现")
+        screenshot("07-listening-stats")
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(element("profile_avatar").waitForExistence(timeout: 10),
+                      "返回设置页失败")
+
+        // 5) 搜索圆圈：点底栏右侧搜索入口进搜索页（放最后，见上）
         let searchTab = app.tabBars.buttons["搜索"]
         if searchTab.exists {
             searchTab.tap()
@@ -86,21 +106,6 @@ final class JutingAutoUITests: XCTestCase {
         }
         XCTAssertTrue(app.navigationBars["搜索"].waitForExistence(timeout: 10),
                       "搜索页未出现")
-        screenshot("06-search")
-        if app.buttons["取消"].exists { app.buttons["取消"].tap() }
-
-        // 5) 设置页资料卡 → 收听统计
-        XCTAssertTrue(app.tabBars.buttons["设置"].waitForExistence(timeout: 10))
-        app.tabBars.buttons["设置"].tap()
-        XCTAssertTrue(element("profile_avatar").waitForExistence(timeout: 10),
-                      "设置资料卡未出现")
-        XCTAssertTrue(app.staticTexts["收听时长"].exists)
-        screenshot("07-settings-profile")
-        app.staticTexts["收听时长"].tap()
-        XCTAssertTrue(app.navigationBars["收听统计"].waitForExistence(timeout: 10),
-                      "收听统计页未出现")
-        XCTAssertTrue(app.staticTexts["单书排行"].waitForExistence(timeout: 5),
-                      "统计页种子排行未出现")
-        screenshot("08-listening-stats")
+        screenshot("08-search")
     }
 }
