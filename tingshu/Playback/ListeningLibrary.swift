@@ -49,6 +49,13 @@ extension Album {
     }
 
     func completed(_ key: String) -> Set<Int64> { heard[key] ?? [] }
+
+    /// 橘听资料卡：全部书籍已听完集数合计。
+    var totalFinishedCount: Int { heard.values.reduce(0) { $0 + $1.count } }
+
+    /// 橘听收听统计：单书已听完集数与有记录的书 key。
+    func finishedCount(for key: String) -> Int { heard[key]?.count ?? 0 }
+    var heardKeys: Set<String> { Set(heard.keys.filter { !(heard[$0]?.isEmpty ?? true) }) }
     func bookmarks(_ key: String) -> [ListeningMark] { marks[key] ?? [] }
 
     func finish(_ chapter: Int64, in key: String) {

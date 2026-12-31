@@ -43,7 +43,7 @@ struct BookTile: View {
             }.font(.caption).foregroundStyle(.secondary)
             if showSource || book.status == 0 || (book.source == SourceRegistry.YTYSXS && (book.playCount ?? 0) > 0) {
                 HStack(spacing: 4) {
-                    if showSource {
+                    if showSource, !SourceRegistry.displayName(src: book.source).isEmpty {
                         Text(SourceRegistry.displayName(src: book.source))
                             .foregroundStyle(Color.accentColor).layoutPriority(1)
                     }

@@ -41,8 +41,8 @@ final class Build245FeatureTests: XCTestCase {
             XCTAssertTrue(mine.contains("听书历史"))
             XCTAssertFalse(mine.contains("备份与同步"))
         }
+        XCTAssertFalse(ios.contains("换源"), "橘听单源，播放页不应有换源入口")
         for player in [ios, and] {
-            XCTAssertTrue(player.contains("换源"))
             XCTAssertTrue(player.contains("播放器设置"))
             XCTAssertTrue(player.contains("player_next_chapter"))
             for removed in ["书签", "睡前", "队列", "还需", "_showSettings("] {

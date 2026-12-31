@@ -226,11 +226,22 @@ final class DiscoverViewModel {
         guard let repo = repo, !isLoading, hasMore, loadError == nil else { return }
         // v2.5.7：捕获本次翻页的目标与页码；切源后旧页结果不得追加到新源列表。
         let target = currentTarget
-        let page = currentPage + 1
+        var page = currentPage + 1
         isLoading = true
         currentPage = page
         do {
-            let result = try await fetch(target: target, page: page)
+            var result = try await fetch(target: target, page: page)
+            // 整页与已加载重复（去重后 0 新增）但还有下一页时自动续翻，
+            // 否则末尾条目不再出现、分页会停住；最多续翻 3 页防死循环。
+            var extraPages = 0
+            while result.hasMore, extraPages < 3,
+                  result.items.allSatisfy({ item in albums.contains { $0.albumId == item.albumId } }) {
+                extraPages += 1
+                page += 1
+                currentPage = page
+                result = try await fetch(target: target, page: page)
+                guard currentTarget == target else { break }
+            }
             guard currentTarget == target,
                   pendingTarget == nil || pendingTarget == target else {
                 isLoading = false
@@ -248,7 +259,7 @@ final class DiscoverViewModel {
                 try? cache?.saveSection(currentCacheKey, albums: albums)
             }
         } catch {
-            currentPage -= 1 // 失败回退页码，允许重试同一页
+            currentPage = page - 1 // 失败回退到失败页之前，允许重试同一页
             // build 24（存量 P2）：失败置轻量反馈态（UI 尾部显示提示 + 重试入口），
             // 不清空已加载列表、不弹窗打断
             loadMoreFailed = true

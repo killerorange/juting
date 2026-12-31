@@ -56,6 +56,12 @@ final class ListeningTimeStore {
     private let kLastListenDay = "listening_last_day"
     /// 优化·数据卡详情：按天收听时长（yyyy-MM-dd → 毫秒），用于近 7 天趋势。
     private let kDaily = "listening_daily_ms"
+    /// 橘听收听统计：按小时收听时长（yyyy-MM-dd-HH → 毫秒），从统计页上线起记，
+    /// 此前无小时级历史（日视图旧时段如实为 0，不编造）。
+    private let kHourly = "listening_hourly_ms"
+    /// 橘听收听统计：按书收听时长（listeningKey → 毫秒）与书名，从统计页上线起记。
+    private let kBookMs = "listening_book_ms"
+    private let kBookTitle = "listening_book_title"
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) { self.defaults = defaults }
@@ -119,7 +125,7 @@ final class ListeningTimeStore {
         return 1
     }
 
-    func addSession(_ ms: Int64) {
+    func addSession(_ ms: Int64, bookKey: String? = nil, bookTitle: String? = nil) {
         guard ms > 0 else { return }
         totalMs += ms
         todayMs += ms
@@ -134,6 +140,76 @@ final class ListeningTimeStore {
         let dayMs = daily[today]?.int64Value ?? 0
         daily[today] = NSNumber(value: dayMs + ms)
         defaults.set(daily, forKey: kDaily)
+        // 橘听收听统计：小时桶 + 按书累计（同一结算口径，不另开计时）
+        let hourKey = Self.hourKey()
+        var hourly = defaults.dictionary(forKey: kHourly) as? [String: NSNumber] ?? [:]
+        hourly[hourKey] = NSNumber(value: (hourly[hourKey]?.int64Value ?? 0) + ms)
+        // 只保留近 400 天小时桶，防无限膨胀
+        if hourly.count > 400 * 24 {
+            let cutoff = Self.dayKey(daysAgo: 400)
+            hourly = hourly.filter { $0.key >= cutoff }
+        }
+        defaults.set(hourly, forKey: kHourly)
+        if let bookKey, !bookKey.isEmpty {
+            var books = defaults.dictionary(forKey: kBookMs) as? [String: NSNumber] ?? [:]
+            books[bookKey] = NSNumber(value: (books[bookKey]?.int64Value ?? 0) + ms)
+            defaults.set(books, forKey: kBookMs)
+            if let bookTitle, !bookTitle.isEmpty {
+                var titles = defaults.dictionary(forKey: kBookTitle) as? [String: String] ?? [:]
+                titles[bookKey] = bookTitle
+                defaults.set(titles, forKey: kBookTitle)
+            }
+        }
+    }
+
+    static func hourKey(_ date: Date = Date()) -> String {
+        let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd-HH"
+        return fmt.string(from: date)
+    }
+
+    static func dayKey(daysAgo: Int) -> String {
+        let d = Calendar.current.date(byAdding: .day, value: -daysAgo, to: Date()) ?? Date()
+        let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd"
+        return fmt.string(from: d)
+    }
+
+    /// 全部按天记录（yyyy-MM-dd → 毫秒）。
+    var dailyMs: [String: Int64] {
+        (defaults.dictionary(forKey: kDaily) as? [String: NSNumber] ?? [:])
+            .mapValues { $0.int64Value }
+    }
+
+    /// 全部按小时记录（yyyy-MM-dd-HH → 毫秒）。
+    var hourlyMs: [String: Int64] {
+        (defaults.dictionary(forKey: kHourly) as? [String: NSNumber] ?? [:])
+            .mapValues { $0.int64Value }
+    }
+
+    /// 按书收听时长（listeningKey → 毫秒）。
+    var bookMs: [String: Int64] {
+        (defaults.dictionary(forKey: kBookMs) as? [String: NSNumber] ?? [:])
+            .mapValues { $0.int64Value }
+    }
+
+    /// 按书书名（listeningKey → 书名）。
+    var bookTitles: [String: String] {
+        defaults.dictionary(forKey: kBookTitle) as? [String: String] ?? [:]
+    }
+
+    /// 删除某书统计记录（按书时长 + 书名）；总时长/按天历史不回溯扣减。
+    func removeBookStat(_ key: String) {
+        var books = defaults.dictionary(forKey: kBookMs) as? [String: NSNumber] ?? [:]
+        books.removeValue(forKey: key)
+        defaults.set(books, forKey: kBookMs)
+        var titles = defaults.dictionary(forKey: kBookTitle) as? [String: String] ?? [:]
+        titles.removeValue(forKey: key)
+        defaults.set(titles, forKey: kBookTitle)
+    }
+
+    /// 橘听资料卡：累计收听天数（按天记录中时长 > 0 的天数）。
+    var listeningDays: Int {
+        let daily = defaults.dictionary(forKey: kDaily) as? [String: NSNumber] ?? [:]
+        return daily.values.filter { $0.int64Value > 0 }.count
     }
 
     /// 优化·数据卡详情：近 N 天（含今天）的收听时长，按日期升序返回。

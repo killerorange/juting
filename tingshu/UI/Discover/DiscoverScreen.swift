@@ -24,12 +24,12 @@ struct DiscoverScreen: View {
     @State private var selectedGroupId = "rank"
     /// 橘听：每个一级分段记住上次选中的二级分类（key = 段 id），来回切换不丢。
     @State private var lastCategoryByGroup: [String: String] = [:]
-    /// 搜索框聚焦态。body 只把 binding 下传给搜索框叶子视图，自己不读，
-    /// 焦点翻转不会引起整页重渲染（build 41 的点书无反应即由此引起）。
+    /// 原生搜索框聚焦态（.searchFocused 绑定）。只写不读，
+    /// 焦点翻转不驱动页面结构变化，点结果行时结构不变。
     @FocusState private var searchFieldFocused: Bool
-    /// 橘听：搜索态。点搜索框进入，只有「取消」退出。
-    /// 收键盘、滚动、点结果行都不改它，因此点行时页面结构不会变化。
-    @State private var searchActive = false
+    /// 首次进搜索 Tab 自动聚焦一次；之后点圆圈/取消的形变与聚焦全交系统，
+    /// 从详情返回不重复弹键盘。
+    @State private var didAutoFocusSearch = false
     @State private var keyword = ""
     @Query private var favorites: [FavoriteModel]
     @Query private var listened: [HistoryModel]
@@ -49,12 +49,18 @@ struct DiscoverScreen: View {
             let outcome = await searcher.search(keyword: text, limitingTo: Set(targets),
                                                 timeout: Self.searchTimeout)
             guard revision == searchRevision else { return }
-            searchResults.append(contentsOf: outcome.albums)
+            appendSearchResults(outcome.albums)
+            searchHasMore = searchHasMore || outcome.hasMore
             failedSources = outcome.failedSourceNames
             isSearching = false
         }
     }
     @State private var searchResults: [Album] = []
+    /// 橘听搜索分页：听友接口每页 10 条，滑到底自动加载下一页。
+    @State private var searchPage = 1
+    @State private var searchHasMore = false
+    @State private var isLoadingMoreSearch = false
+    @State private var searchLoadMoreFailed = false
     @State private var isSearching = false
     @State private var searchError: String?
     /// build 21 · 反馈 5（Bug C）：逐源容错搜索——失败源收集并如实提示，不拖垮整体
@@ -129,10 +135,26 @@ struct DiscoverScreen: View {
         NavigationStack {
             VStack(spacing: 0) {
                 if mode == .search {
-                    searchBar
                     searchContent
                 } else {
                     libraryContent
+                }
+            }
+            // 橘听：搜索 Tab 用原生 .searchable（照橘读 ShelfSearchView），
+            // iOS 26 点底栏搜索圆圈时圆圈形变成底部搜索框、取消缩回圆圈，
+            // 都是系统动画；placement 不写死，默认在搜索 Tab 落底栏才有形变。
+            .modifier(NativeSearchModifier(
+                enabled: mode == .search,
+                keyword: $keyword,
+                focused: $searchFieldFocused,
+                onSubmit: { performSearch() }
+            ))
+            // 原生清除钮（或删空关键词）→ 清结果回历史/大家都在听，
+            // 与旧自绘搜索框的 × 行为一致。
+            .onChange(of: keyword) { _, newValue in
+                if newValue.trimmingCharacters(in: .whitespaces).isEmpty,
+                   !submitted.isEmpty {
+                    resetSearch()
                 }
             }
             .navigationDestination(for: EditionGroup.self) { group in
@@ -150,12 +172,18 @@ struct DiscoverScreen: View {
                     openedOrder = Dictionary(uniqueKeysWithValues: visible.enumerated().map { ($0.element.id, $0.offset) })
                 }
             }
-            .toolbar(.hidden, for: .navigationBar)
+            // 搜索页保留原生顶栏（照橘读），.searchable 才有完整挂载环境；
+            // 发现页继续隐藏顶栏。
+            .navigationTitle(mode == .search ? "搜索" : "")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(mode == .discover ? .hidden : .visible, for: .navigationBar)
             .onAppear {
                 history = historyStore.all
                 if mode == .search {
-                    searchActive = true
-                    searchFieldFocused = true
+                    if !didAutoFocusSearch {
+                        didAutoFocusSearch = true
+                        searchFieldFocused = true
+                    }
                 } else {
                     syncSources()
                 }
@@ -168,50 +196,16 @@ struct DiscoverScreen: View {
 
     // MARK: - 搜索栏与搜索态
 
-    private var searchBar: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 12) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                DiscoverSearchField(
-                    keyword: $keyword,
-                    focused: $searchFieldFocused,
-                    onActivate: { if !searchActive { searchActive = true } },
-                    onSubmit: { performSearch() }
-                )
-                if !keyword.isEmpty {
-                    Button {
-                        resetSearch()
-                        searchFieldFocused = true
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .accessibilityLabel("清除")
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
-
-            if searchActive {
-                Button("取消") {
-                    searchFieldFocused = false
-                    resetSearch()
-                }
-                .accessibilityIdentifier("discover_search_cancel")
-            }
-        }
-        .padding(.horizontal)
-        .padding(.vertical, 6)
-    }
-
     /// 清掉关键词与结果；不改变是否处于搜索态。
     private func resetSearch() {
         searchRevision = UUID()
         keyword = ""
         submitted = ""
         searchResults = []
+        searchPage = 1
+        searchHasMore = false
+        isLoadingMoreSearch = false
+        searchLoadMoreFailed = false
         searchError = nil
         failedSources = []
         isSearching = false
@@ -241,7 +235,7 @@ struct DiscoverScreen: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 8)
-                .padding(.bottom, 72)
+                .padding(.bottom, 96)
             }
             .scrollDismissesKeyboard(.immediately)
         }
@@ -460,6 +454,71 @@ struct DiscoverScreen: View {
         }
     }
 
+    /// 搜索结果尾部：有下一页时出现即自动加载；失败给重试；到底给一句轻提示。
+    @ViewBuilder
+    private var searchLoadMoreFooter: some View {
+        if searchLoadMoreFailed {
+            HStack(spacing: 8) {
+                Text("加载更多失败").font(.caption).foregroundStyle(.secondary)
+                Button("重试") { loadMoreSearch() }.font(.caption)
+            }
+            .frame(maxWidth: .infinity)
+            .listRowSeparator(.hidden)
+        } else if searchHasMore {
+            ProgressView()
+                .frame(maxWidth: .infinity)
+                .listRowSeparator(.hidden)
+                // task(id:) 而非 onAppear：首搜未结束时 footer 先出现，
+                // onAppear 会被 guard 吞掉且不再触发；状态变化时重跑。
+                .task(id: "\(searchPage)-\(searchHasMore)-\(isSearching)") { loadMoreSearch() }
+        } else if searchPage > 1 {
+            Text("没有更多了")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .listRowSeparator(.hidden)
+        }
+    }
+
+    /// 追加一页结果并按源+专辑 id 去重（接口翻页偶有重叠）。
+    private func appendSearchResults(_ albums: [Album]) {
+        let existing = Set(searchResults.map { "\($0.source)|\($0.albumId)" })
+        searchResults.append(contentsOf: albums.filter {
+            !existing.contains("\($0.source)|\($0.albumId)")
+        })
+    }
+
+    /// 加载搜索下一页：换词/取消时 searchRevision 变化，旧页结果直接丢弃；
+    /// 失败不推进页码，尾部重试仍请求同一页。
+    private func loadMoreSearch() {
+        guard searchHasMore, !isSearching, !isLoadingMoreSearch,
+              let container = appContainer else { return }
+        let revision = searchRevision
+        let kw = submitted
+        let nextPage = searchPage + 1
+        isLoadingMoreSearch = true
+        searchLoadMoreFailed = false
+        Task { @MainActor in
+            let searcher = AggregateSearcher(
+                searcher: container.sourceRouter,
+                enabledStore: container.sourceEnabledStore)
+            let outcome = await searcher.search(keyword: kw, page: nextPage,
+                                                timeout: Self.searchTimeout)
+            guard revision == searchRevision else { return }
+            isLoadingMoreSearch = false
+            appendSearchResults(outcome.albums)
+            // 任一源失败都不推进页码：重试同一页，去重保证不重复上屏。
+            if !outcome.failedSourceNames.isEmpty {
+                searchLoadMoreFailed = true
+                failedSources = outcome.failedSourceNames
+                return
+            }
+            searchPage = nextPage
+            searchHasMore = outcome.hasMore
+            failedSources = outcome.failedSourceNames
+        }
+    }
+
     @ViewBuilder
     private var searchResultsContent: some View {
         if isSearching && searchResults.isEmpty {
@@ -479,7 +538,7 @@ struct DiscoverScreen: View {
             Spacer()
             Text("没有找到「\(submitted)」相关的有声书").foregroundStyle(.secondary)
             Spacer()
-            failedSourceFooter.padding(.horizontal).padding(.bottom, 72)
+            failedSourceFooter.padding(.horizontal).padding(.bottom, 96)
         } else {
             let groups = EditionGroup.results(searchResults, matching: submitted, preserving: openedOrder)
             List {
@@ -491,10 +550,11 @@ struct DiscoverScreen: View {
                     .listRowBackground(selectionBackground(lastOpenedGroup == group.id))
                 }
                 failedSourceFooter
+                searchLoadMoreFooter
             }
             .id(searchRevision)
             .listStyle(.plain)
-            .contentMargins(.bottom, 72, for: .scrollContent)
+            .contentMargins(.bottom, 96, for: .scrollContent)
             .scrollDismissesKeyboard(.immediately)
         }
     }
@@ -517,7 +577,7 @@ struct DiscoverScreen: View {
             .listRowBackground(selectionBackground(lastOpenedEdition == book.listeningKey))
         }
         .listStyle(.plain)
-        .contentMargins(.bottom, 72, for: .scrollContent)
+        .contentMargins(.bottom, 96, for: .scrollContent)
         .navigationTitle("选择版本")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -614,8 +674,17 @@ struct DiscoverScreen: View {
                             BookTile(book: album)
                         }.buttonStyle(.plain)
                         .accessibilityIdentifier("discover_album_row_\(idx)")
+                        // 橘听分页修复：靠 LazyVGrid 末尾条目出现触发加载更多。
+                        // 原 footer ProgressView.onAppear 在 ScrollView 里时机不可靠
+                        // （首屏即触发被 isLoading guard 吞掉、滑到底不再触发），
+                        // 表现为第 1 页到底就停。提前 6 本预加载，滚动不断档。
+                        .onAppear {
+                            if idx >= viewModel.albums.count - 6 {
+                                Task { await viewModel.loadMore() }
+                            }
+                        }
                     }
-                    }.padding(.horizontal).padding(.bottom, 72)
+                    }.padding(.horizontal).padding(.bottom, 96)
                     if viewModel.loadMoreFailed {
                         // build 24（存量 P2）：加载更多失败的轻量反馈——不弹窗打断，
                         // 列表尾部一行提示 + 重试入口（成功后回到自动加载态）
@@ -627,10 +696,14 @@ struct DiscoverScreen: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
                     } else if viewModel.hasMore {
+                        // 仅作加载指示，触发靠网格末尾条目 onAppear（见上）。
                         ProgressView()
-                            .onAppear {
-                                Task { await viewModel.loadMore() }
-                            }
+                            .padding(.vertical, 8)
+                    } else if !viewModel.albums.isEmpty {
+                        Text("没有更多了")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 8)
                     }
                 }
                 // 换分类时网格回到顶部
@@ -674,13 +747,16 @@ struct DiscoverScreen: View {
         lastOpenedGroup = nil
         lastOpenedEdition = nil
         openedOrder = [:]
-        searchActive = true
         keyword = kw
         searchFieldFocused = false
         isSearching = true
         searchError = nil
         failedSources = []
         searchResults = []
+        searchPage = 1
+        searchHasMore = false
+        isLoadingMoreSearch = false
+        searchLoadMoreFailed = false
         historyStore.add(kw)
         history = historyStore.all
 
@@ -704,38 +780,40 @@ struct DiscoverScreen: View {
             let outcome = await searcher.search(keyword: kw, timeout: Self.searchTimeout) { partial in
                 guard revision == searchRevision else { return }
                 searchResults = partial.albums
+                searchHasMore = partial.hasMore
                 failedSources = partial.failedSourceNames
             }
             guard revision == searchRevision else { return }
             searchResults = outcome.albums
+            searchHasMore = outcome.hasMore
             failedSources = outcome.failedSourceNames
             isSearching = false
             if outcome.allFailed {
-                searchError = "听友暂时连接不上，请稍后重试"
+                searchError = "暂时连接不上，请稍后重试"
             }
         }
     }
 
-    // MARK: - 焦点态隔离叶子视图
+    // MARK: - 原生搜索框
 
-    /// 搜索框叶子视图：焦点态只在这里读，聚焦时通知父视图进入搜索态。
-    private struct DiscoverSearchField: View {
+    /// 搜索 Tab 的原生 .searchable 挂载点。发现栏不挂，避免浏览页出现搜索框。
+    /// 提交走 onSubmit(of: .search)；取消/形变动画由系统处理，
+    /// 取消后关键词与结果保留，再点圆圈展开仍在原地（原生搜索框自带清除钮）。
+    private struct NativeSearchModifier: ViewModifier {
+        let enabled: Bool
         @Binding var keyword: String
         @FocusState.Binding var focused: Bool
-        let onActivate: () -> Void
         let onSubmit: () -> Void
 
-        var body: some View {
-            TextField("搜索书名 / 作者 / 主播", text: $keyword)
-                .submitLabel(.search)
-                .accessibilityIdentifier("discover_search_field")
-                .focused($focused)
-                .onChange(of: focused) { _, isFocused in
-                    if isFocused { onActivate() }
-                }
-                .onSubmit {
-                    onSubmit()
-                }
+        func body(content: Content) -> some View {
+            if enabled {
+                content
+                    .searchable(text: $keyword, prompt: "搜索书名 / 作者 / 主播")
+                    .searchFocused($focused)
+                    .onSubmit(of: .search) { onSubmit() }
+            } else {
+                content
+            }
         }
     }
 }
@@ -792,7 +870,7 @@ private struct DiscoverResultLabel: View {
     }
 
     private var details: String {
-        var parts = [SourceRegistry.displayName(src: book.source)]
+        var parts = [SourceRegistry.displayName(src: book.source)].filter { !$0.isEmpty }
         if let count = book.chapterCount { parts.append("\(count) 集") }
         if book.status == 0 { parts.append("已完结") }
         if book.source == SourceRegistry.YTYSXS, let views = book.playCount, views > 0 {

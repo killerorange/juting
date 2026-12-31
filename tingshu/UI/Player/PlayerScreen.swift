@@ -9,12 +9,12 @@ struct PlayerScreen: View {
     /// SwiftUI 已知限制（只有最后挂载的可靠生效），真机表现为倍速/章节按钮点不出弹窗。
     /// 官方推荐形态：单枚举驱动 `.sheet(item:)`，同一时刻最多呈现一个弹窗，行为确定。
     enum PlayerSheet: Identifiable, Equatable {
-        case speed, chapters, sleepTimer, editions, settings
+        case chapters, settings
         var id: Self { self }
     }
 
     @AppStorage("seek_step") private var step = 15
-    @State private var coverTint = Color.accentColor
+    @State private var coverTint = Color.secondary
     @State private var activeSheet: PlayerSheet?
     @State private var isFavorite = false
     /// v2.4.6：播放失败计数去抖（同一条错误只记一次）。
@@ -32,24 +32,9 @@ struct PlayerScreen: View {
                 }.frame(maxWidth: .infinity, minHeight: 48).contentShape(Rectangle())
             }
             .accessibilityIdentifier("player_chapters")
-            Button { activeSheet = .editions } label: {
-                VStack(spacing: 3) {
-                    Image(systemName: "arrow.left.arrow.right").font(.title2)
-                    Text("换源").font(.footnote)
-                }.frame(maxWidth: .infinity, minHeight: 48).contentShape(Rectangle())
-            }.disabled(pm?.currentAlbum == nil)
-            Button { activeSheet = .sleepTimer } label: {
-                VStack(spacing: 3) {
-                    Image(systemName: "clock").font(.title2)
-                    if let pm { SleepReadout(pm: pm).font(.footnote) }
-                }.frame(maxWidth: .infinity, minHeight: 48).contentShape(Rectangle())
-            }
-            Button { activeSheet = .speed } label: {
-                VStack(spacing: 3) {
-                    Text(ListeningLibrary.rate(pm?.speed ?? 1.0)).font(.headline).monospacedDigit()
-                    Text("倍速").font(.footnote)
-                }.frame(maxWidth: .infinity, minHeight: 48).contentShape(Rectangle())
-            }
+            // 橘听：单源；定时/倍速改原生弹出菜单（液态玻璃），不弹 sheet。
+            timerMenu
+            speedMenu
             Button { activeSheet = .settings } label: {
                 VStack(spacing: 3) {
                     Image(systemName: "slider.horizontal.3").font(.title2)
@@ -62,9 +47,124 @@ struct PlayerScreen: View {
         .lineLimit(1)
         .minimumScaleFactor(0.7)
         .buttonStyle(.pressable)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(.primary)
         .padding(.horizontal, 10)
+        .padding(.vertical, 6)
         .frame(maxWidth: 460)
+        .glassCapsule()
+        .padding(.horizontal, 16)
+    }
+
+    // MARK: - 定时 / 倍速弹出菜单
+
+    private static let speedPresets: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0]
+    private static let timerMinutePresets = [5, 10, 15, 30, 45, 60, 90]
+
+    private var speedMenu: some View {
+        Menu {
+            if let pm {
+                Picker("播放速度", selection: Binding(get: { pm.speed }, set: { pm.speed = $0 })) {
+                    ForEach(Self.speedPresets, id: \.self) { rate in
+                        Text(ListeningLibrary.rate(rate)).tag(rate)
+                    }
+                }
+            }
+        } label: {
+            VStack(spacing: 3) {
+                Text(ListeningLibrary.rate(pm?.speed ?? 1.0)).font(.headline).monospacedDigit()
+                Text("倍速").font(.footnote)
+            }.frame(maxWidth: .infinity, minHeight: 48).contentShape(Rectangle())
+        }
+        .disabled(pm == nil)
+        .accessibilityLabel("倍速 \(ListeningLibrary.rate(pm?.speed ?? 1.0))")
+        .accessibilityIdentifier("player_speed")
+    }
+
+    private var timerMenu: some View {
+        Menu {
+            if let pm {
+                if pm.sleepConfig.mode != .off {
+                    Section {
+                        Text(timerStatusText(pm))
+                    }
+                }
+                menuCheckButton("关闭", selected: pm.sleepConfig.mode == .off) {
+                    applyTimer(pm, mode: .off)
+                }
+                Menu("按章节") {
+                    ForEach(1...3, id: \.self) { count in
+                        menuCheckButton("听完 \(count) 章后停止",
+                                        selected: pm.sleepConfig.mode == .endOfChapter && pm.sleepConfig.chapters == count) {
+                            applyTimer(pm, mode: .endOfChapter, chapters: count)
+                        }
+                    }
+                }
+                Menu("倒计时") {
+                    ForEach(Self.timerMinutePresets, id: \.self) { minutes in
+                        menuCheckButton("\(minutes) 分钟",
+                                        selected: pm.sleepConfig.mode == .countdown && pm.sleepConfig.minutes == minutes) {
+                            applyTimer(pm, mode: .countdown, minutes: minutes)
+                        }
+                    }
+                }
+                Menu("定点") {
+                    ForEach(0..<24, id: \.self) { hour in
+                        Menu(String(format: "%02d 时", hour)) {
+                            ForEach([0, 15, 30, 45], id: \.self) { minute in
+                                let minuteOfDay = hour * 60 + minute
+                                menuCheckButton(String(format: "%02d:%02d", hour, minute),
+                                                selected: pm.sleepConfig.mode == .scheduledTime && pm.sleepConfig.minuteOfDay == minuteOfDay) {
+                                    applyTimer(pm, mode: .scheduledTime, minuteOfDay: minuteOfDay)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } label: {
+            VStack(spacing: 3) {
+                Image(systemName: "clock").font(.title2)
+                if let pm { SleepReadout(pm: pm).font(.footnote) }
+            }.frame(maxWidth: .infinity, minHeight: 48).contentShape(Rectangle())
+        }
+        .disabled(pm == nil)
+        .accessibilityLabel("定时")
+        .accessibilityIdentifier("player_sleep_timer")
+    }
+
+    private func timerStatusText(_ pm: PlaybackManager) -> String {
+        switch pm.sleepConfig.mode {
+        case .off: return "定时未开启"
+        case .endOfChapter: return "听完 \(pm.sleepConfig.chapters) 章后停止"
+        case .countdown, .scheduledTime:
+            if let deadline = pm.sleepDeadline {
+                let f = DateFormatter()
+                f.dateFormat = "HH:mm"
+                return "将于 \(f.string(from: deadline)) 停止"
+            }
+            return "定时已开启"
+        }
+    }
+
+    private func applyTimer(_ pm: PlaybackManager, mode: SleepTimerMode,
+                            chapters: Int? = nil, minutes: Int? = nil, minuteOfDay: Int? = nil) {
+        var config = pm.sleepConfig
+        config.mode = mode
+        if let chapters { config.chapters = chapters }
+        if let minutes { config.minutes = minutes }
+        if let minuteOfDay { config.minuteOfDay = minuteOfDay }
+        pm.applySleepTimer(config: config)
+    }
+
+    private func menuCheckButton(_ title: String, selected: Bool,
+                                 action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            if selected {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(title)
+            }
+        }
     }
 
     var body: some View {
@@ -218,33 +318,14 @@ struct PlayerScreen: View {
                 Group {
                     if let pm {
                         switch sheet {
-                        case .speed:
-                            SpeedSheet(speed: Binding(
-                                get: { pm.speed },
-                                set: { pm.speed = $0 }
-                            )) { s in pm.speed = s }
                         case .chapters:
                             ChapterListSheet(
                                 chapters: pm.currentChapters,
-                                // 用真实章序号定位当前项（原按标题匹配，同名章节会错位）
                                 currentIdx: pm.currentChapterIdx,
                                 completed: ListeningLibrary.shared.completed(bookKey)
                             ) { idx in
                                 pm.playChapter(at: idx)
                             }
-                        case .sleepTimer:
-                            // build 21 · 反馈 1（Bug A）：定时弹窗接线——逻辑复用 build 20 已修好的
-                            // applySleepTimer 三模式体系。
-                            SleepTimerSheet(
-                                config: Binding(
-                                    get: { pm.sleepConfig },
-                                    set: { c in pm.applySleepTimer(config: c) }
-                                )
-                            ) { c in
-                                pm.applySleepTimer(config: c)
-                            }
-                        case .editions:
-                            EditionPicker(pm: pm)
                         case .settings:
                             PlayerSettingsSheet(
                                 introSec: pm.introSkipSeconds, outroSec: pm.outroSkipSeconds,

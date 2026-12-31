@@ -11,6 +11,11 @@ struct MineScreen: View {
     @State private var showCacheMessage = false
     // 优化·缓存清理量化：记录上次清理时间与释放量，清理后一并返回给用户。
     @AppStorage("cacheLastClearedAt") private var cacheLastClearedAt: Double = 0
+    // 橘听资料卡：名字可编辑，默认「小橘」
+    @AppStorage("profile_name") private var profileName = "小橘"
+    @State private var showEditName = false
+    @State private var editingName = ""
+    @Query private var favorites: [FavoriteModel]
     @AppStorage("cacheLastFreedBytes") private var cacheLastFreedBytes: Int = 0
 
     /// 展示版本号：动态读 Bundle 的 CFBundleShortVersionString / CFBundleVersion，
@@ -25,23 +30,73 @@ struct MineScreen: View {
     var body: some View {
         NavigationStack {
             List {
-                // v2.4.8 · 听书数据三列卡（大数字 + 小标签，首屏即见）。
-                Section("听书数据") {
-                    // 优化·数据卡点击进详情：近 7 天趋势
-                    NavigationLink {
-                        ListeningTrendScreen()
-                    } label: {
-                        DataCardContent(store: container?.listeningTimeStore)
+                // 橘听：个人资料卡（照橘读）——Logo、名字、标语、四项数据卡。
+                Section {
+                    VStack(spacing: 10) {
+                        Image(systemName: "headphones")
+                            .font(.system(size: 54, weight: .medium))
+                            .foregroundStyle(Color.orange)
+                            .padding(.top, 12)
+                        HStack(spacing: 6) {
+                            Text(profileName)
+                                .font(.system(size: 28, weight: .bold))
+                            Button {
+                                editingName = profileName
+                                showEditName = true
+                            } label: {
+                                Image(systemName: "pencil")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("编辑名字")
+                        }
+                        Text("让听书回到你喜欢的样子")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        NavigationLink {
+                            ListeningTrendScreen()
+                        } label: {
+                            DataCardContent(store: container?.listeningTimeStore,
+                                            shelfCount: favorites.count)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, 6)
                     }
+                    .frame(maxWidth: .infinity)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 8, trailing: 4))
                 }
 
                 Section("常用") {
                     NavigationLink("听书历史") {
                         HistoryScreen()
                     }.accessibilityIdentifier("mine_history")
-                    NavigationLink("外观模式") {
-                        ThemePickerScreen()
+                    NavigationLink("我的下载") {
+                        DownloadsScreen()
+                    }.accessibilityIdentifier("mine_downloads")
+                    // 橘听：外观模式照橘读——点行直接弹液态玻璃菜单（iOS 26 原生 Menu），
+                    // 不跳子页面；选中带对勾，选择即生效并保存（ThemeStore）。
+                    Menu {
+                        Picker("外观模式", selection: themeModeBinding) {
+                            Text("浅色").tag(ThemeStore.MODE_LIGHT)
+                            Text("深色").tag(ThemeStore.MODE_DARK)
+                            Text("跟随系统").tag(ThemeStore.MODE_FOLLOW_SYSTEM)
+                        }
+                    } label: {
+                        HStack {
+                            Label("外观模式", systemImage: "circle.lefthalf.filled")
+                                .foregroundStyle(Color.primary)
+                            Spacer()
+                            Text(themeModeTitle)
+                                .foregroundStyle(.secondary)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .contentShape(Rectangle())
                     }
+                    .accessibilityIdentifier("mine_theme")
                     Button {
                         showClearCacheConfirm = true
                     } label: {
@@ -76,14 +131,23 @@ struct MineScreen: View {
                     NavigationLink("免责声明") {
                         DisclaimerScreen()
                     }
-                    Text("基于开源项目 tangxl00/tingshu（MIT 协议）改造，数据来源 tingyouba 听友源。")
+                    Text("基于开源项目 tangxl00/tingshu（MIT 协议）改造。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
+            .contentMargins(.bottom, 96, for: .scrollContent) // 迷你播放条上移后底部留白，末行不被挡
             .toolbar(.hidden, for: .navigationBar)
             .onAppear {
                 cacheBytes = CacheCleaner.cacheSizeBytes()
+            }
+        }
+        .alert("编辑名字", isPresented: $showEditName) {
+            TextField("名字", text: $editingName)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                let name = editingName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty { profileName = name }
             }
         }
         // v2.0.5：缓存清理确认 + 结果提示
@@ -107,6 +171,27 @@ struct MineScreen: View {
         }
     }
 
+    /// 外观模式菜单当前值（读 ThemeStore，@Observable 驱动行右侧文字即时更新）。
+    private var themeMode: Int {
+        container?.themeStore.themeMode ?? ThemeStore.MODE_FOLLOW_SYSTEM
+    }
+
+    private var themeModeTitle: String {
+        switch themeMode {
+        case ThemeStore.MODE_LIGHT: return "浅色"
+        case ThemeStore.MODE_DARK: return "深色"
+        default: return "跟随系统"
+        }
+    }
+
+    /// 菜单内 Picker 绑定：选择即写入 ThemeStore（保存 + 根视图 preferredColorScheme 生效）。
+    private var themeModeBinding: Binding<Int> {
+        Binding(
+            get: { themeMode },
+            set: { container?.themeStore.setMode($0) }
+        )
+    }
+
     static func formatClearDate(_ ts: Double) -> String {
         guard ts > 0 else { return "—" }
         let d = Date(timeIntervalSince1970: ts)
@@ -124,44 +209,6 @@ struct MineScreen: View {
     }
 }
 
-struct ThemePickerScreen: View {
-    @Environment(\.appContainer) private var container
-
-    private var themeMode: Int {
-        container?.themeStore.themeMode ?? ThemeStore.MODE_FOLLOW_SYSTEM
-    }
-
-    var body: some View {
-        List {
-            themeRow("浅色", mode: ThemeStore.MODE_LIGHT)
-            themeRow("深色", mode: ThemeStore.MODE_DARK)
-            themeRow("跟随系统", mode: ThemeStore.MODE_FOLLOW_SYSTEM)
-        }
-        .navigationTitle("外观模式")
-    }
-
-    /// 统一选择行：按压反馈（.pressable）+ 选中高亮底色，选中态与按压态可区分
-    private func themeRow(_ title: String, mode: Int) -> some View {
-        let selected = themeMode == mode
-        return Button {
-            container?.themeStore.setMode(mode)
-        } label: {
-            HStack {
-                Text(title)
-                    .foregroundStyle(Color.primary)
-                Spacer()
-                if selected {
-                    Image(systemName: "checkmark")
-                        .foregroundStyle(Color.accentColor)
-                }
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.pressable)
-        .listRowBackground(Color.clear)
-    }
-}
-
 extension View {
     func checkmark(_ show: Bool) -> some View {
         HStack {
@@ -173,91 +220,61 @@ extension View {
 }
 
 
-struct ListeningTrendScreen: View {
-    @Environment(\.appContainer) private var container
-
-    private var days: [(day: String, ms: Int64)] {
-        container?.listeningTimeStore.lastNDays(7) ?? []
-    }
-
-    var body: some View {
-        List {
-            Section("近 7 天") {
-                ForEach(days, id: \.day) { item in
-                    HStack {
-                        Text(Self.shortDay(item.day))
-                            .frame(width: 52, alignment: .leading)
-                        GeometryReader { geo in
-                            ZStack(alignment: .leading) {
-                                RoundedRectangle(cornerRadius: 4)
-                                    .fill(Color.accentColor.opacity(0.12))
-                                RoundedRectangle(cornerRadius: 4)
-                                    .fill(Color.accentColor)
-                                    .frame(width: Self.barWidth(ms: item.ms, maxWidth: geo.size.width,
-                                                                 maxMs: days.map { $0.ms }.max() ?? 1))
-                            }
-                        }
-                        .frame(height: 14)
-                        Text(formatTime(item.ms))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 62, alignment: .trailing)
-                    }
-                }
-            }
-        }
-        .navigationTitle("收听趋势")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-
-    static func shortDay(_ day: String) -> String {
-        let parts = day.split(separator: "-")
-        guard parts.count == 3 else { return day }
-        return "\(parts[1])/\(parts[2])"
-    }
-
-    static func barWidth(ms: Int64, maxWidth: CGFloat, maxMs: Int64) -> CGFloat {
-        guard maxMs > 0 else { return 0 }
-        return maxWidth * CGFloat(Double(ms) / Double(maxMs))
-    }
-
-    func formatTime(_ ms: Int64) -> String {
-        let sec = ms / 1000
-        let h = sec / 3600
-        let m = (sec % 3600) / 60
-        if h > 0 { return "\(h)h\(m)m" }
-        return "\(m)m"
-    }
-}
-
-
-
-/// 优化·数据卡内容：拆成独立视图，降低 SwiftUI 类型检查负担。
+/// 橘听资料卡数据行：收听时长 / 书架书籍 / 收听天数 / 已听集数，
+/// 白色圆角卡一行四项，大数字 + 单位 + 标签，竖线分隔（照橘读）。
 private struct DataCardContent: View {
     let store: ListeningTimeStore?
+    let shelfCount: Int
 
     var body: some View {
         HStack(spacing: 0) {
-            cell(title: "总时长", value: formatTime(store?.totalMs ?? 0))
-            cell(title: "今日时长", value: formatTime(store?.todayMs ?? 0))
-            cell(title: "连续听书", value: "\(store?.streakDays ?? 0) 天")
+            cell(durationValue, unit: durationUnit, label: "收听时长")
+            divider
+            cell("\(shelfCount)", unit: "本", label: "书架书籍")
+            divider
+            cell("\(store?.listeningDays ?? 0)", unit: "天", label: "收听天数")
+            divider
+            cell("\(ListeningLibrary.shared.totalFinishedCount)", unit: "集", label: "已听集数")
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 18)
+        .padding(.horizontal, 8)
+        .background(Color(uiColor: .secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .contentShape(Rectangle())
     }
 
-    private func cell(title: String, value: String) -> some View {
-        VStack(spacing: 4) {
-            Text(value).font(.headline)
-            Text(title).font(.caption).foregroundStyle(.secondary)
+    private var divider: some View {
+        Rectangle()
+            .fill(Color.secondary.opacity(0.25))
+            .frame(width: 0.5, height: 44)
+    }
+
+    private func cell(_ value: String, unit: String, label: String) -> some View {
+        VStack(spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(value)
+                    .font(.system(size: 30, weight: .bold))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                Text(unit)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity)
     }
 
-    private func formatTime(_ ms: Int64) -> String {
-        let sec = ms / 1000
-        let h = sec / 3600
-        let m = (sec % 3600) / 60
-        if h > 0 { return "\(h)小时\(m)分" }
-        return "\(m)分钟"
+    /// 收听时长自适应：不足 1 小时显示分钟，满 1 小时显示小时（一位小数）。
+    private var durationMinutes: Int { Int((store?.totalMs ?? 0) / 60_000) }
+    private var durationValue: String {
+        let m = durationMinutes
+        if m < 60 { return "\(m)" }
+        let h = Double(m) / 60
+        return h == h.rounded() ? String(Int(h)) : String(format: "%.1f", h)
     }
+    private var durationUnit: String { durationMinutes < 60 ? "分钟" : "小时" }
 }

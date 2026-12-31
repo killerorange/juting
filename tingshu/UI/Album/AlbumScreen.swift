@@ -94,10 +94,12 @@ struct AlbumScreen: View {
                         if let teller = album.teller {
                             Text("播音：\(teller)").font(.caption).foregroundStyle(.secondary)
                         }
-                        Text(SourceRegistry.displayName(src: album.source))
-                            .font(.caption2)
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(.quaternary, in: Capsule())
+                        if !SourceRegistry.displayName(src: album.source).isEmpty {
+                            Text(SourceRegistry.displayName(src: album.source))
+                                .font(.caption2)
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(.quaternary, in: Capsule())
+                        }
                     }
                 }
                 // build 54 · 需求 a（「选中该章节并恢复到历史进度点」）：
@@ -111,8 +113,11 @@ struct AlbumScreen: View {
                             Text("继续收听：\(plan.chapter.title) · \(progressText(plan))")
                                 .lineLimit(1)
                         }
-                        .font(.subheadline)
+                        .font(.subheadline.weight(.medium))
+                        .padding(.horizontal, 14).padding(.vertical, 9)
+                        .glassCapsule(interactive: true)
                     }
+                    .buttonStyle(.plain)
                     .accessibilityIdentifier("album_resume_button")
                 }
             }
@@ -143,12 +148,29 @@ struct AlbumScreen: View {
                         }
                         Spacer()
                         if let index = chapters.firstIndex(where: isCurrentChapter) {
-                            Button("定位当前章") {
+                            Button {
                                 selectedGroup = ChapterRanges.group(of: index, total: chapters.count)
                                 let id = chapters[index].chapterId
                                 DispatchQueue.main.async { proxy.scrollTo(id, anchor: .center) }
-                            }.font(.caption).buttonStyle(.borderless)
+                            } label: {
+                                Text("定位当前章").font(.caption)
+                                    .padding(.horizontal, 10).padding(.vertical, 6)
+                                    .glassCapsule(interactive: true)
+                            }
+                            .buttonStyle(.plain)
                         }
+                        Button {
+                            ChapterDownloadManager.shared.enqueueBatch(
+                                album: album,
+                                chapters: displayedChapters.map { ($0.chapter, $0.position) })
+                        } label: {
+                            Label("下载本组", systemImage: "arrow.down.circle")
+                                .font(.caption)
+                                .padding(.horizontal, 10).padding(.vertical, 6)
+                                .glassCapsule(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("album_download_group")
                         Button {
                             chaptersReversed.toggle()
                             selectedGroup = chaptersReversed
@@ -157,8 +179,10 @@ struct AlbumScreen: View {
                             Label(chaptersReversed ? "倒序" : "正序",
                                   systemImage: chaptersReversed ? "arrow.down" : "arrow.up")
                                 .font(.caption)
+                                .padding(.horizontal, 10).padding(.vertical, 6)
+                                .glassCapsule(interactive: true)
                         }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(.plain)
                         .accessibilityIdentifier("album_chapter_order_toggle")
                     }
                     if ChapterRanges.enabled(chapters.count) {
@@ -170,6 +194,7 @@ struct AlbumScreen: View {
                     }
                     ForEach(displayedChapters) { row in
                         let ch = row.chapter
+                        HStack(spacing: 4) {
                         Button {
                             startPlayback(ch)
                         } label: {
@@ -207,7 +232,21 @@ struct AlbumScreen: View {
                             .contentShape(Rectangle())
                         }
                         .foregroundStyle(isCurrentChapter(ch) ? Color.accentColor : (isChapterListened(ch) ? Color.secondary : Color.primary))
+                        downloadButton(ch, position: row.position)
+                        }
                         .contextMenu {
+                            if let rec = ChapterDownloadManager.shared.record(
+                                src: album.source, albumId: album.albumId, chapterIdx: ch.index),
+                               rec.state == .done {
+                                Button("删除下载", role: .destructive) {
+                                    ChapterDownloadManager.shared.delete(id: rec.id)
+                                }
+                            } else {
+                                Button("下载本章") {
+                                    ChapterDownloadManager.shared.enqueue(
+                                        album: album, chapter: ch, position: row.position)
+                                }
+                            }
                             Button(isChapterListened(ch) ? "标为未听" : "标为已听") {
                                 ListeningLibrary.shared.setFinished([ch.chapterId], key: album.listeningKey, value: !isChapterListened(ch))
                             }
@@ -258,6 +297,8 @@ struct AlbumScreen: View {
                 }
             }
         }
+        .listStyle(.insetGrouped)
+        .contentMargins(.bottom, 96, for: .scrollContent) // 迷你播放条上移后底部留白，末章不被挡
         .navigationTitle(album.title)
         .navigationBarTitleDisplayMode(.large)
         // v2.2.5：章节加载改非结构化 Task——`.task` 会随视图重渲染/滚动取消，
@@ -457,6 +498,43 @@ struct AlbumScreen: View {
             chapters: chapters,
             startArrayPosition: position,
             startPosMs: resumeMs)
+    }
+
+    /// 章节行下载状态按钮：未下载=下载图标，排队/下载中=进度圈，已下载=对勾，失败=重试。
+    @ViewBuilder
+    private func downloadButton(_ ch: Chapter, position: Int) -> some View {
+        let manager = ChapterDownloadManager.shared
+        let record = manager.record(src: album.source, albumId: album.albumId,
+                                    chapterIdx: ch.index)
+        switch record?.state {
+        case .done:
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("已下载")
+        case .pending, .downloading:
+            ProgressView(value: record?.progress ?? 0)
+                .progressViewStyle(.circular)
+                .controlSize(.small)
+                .accessibilityLabel("下载中")
+        case .failed:
+            Button {
+                if let record { manager.retry(id: record.id) }
+            } label: {
+                Image(systemName: "exclamationmark.arrow.circlepath")
+                    .foregroundStyle(.red)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("下载失败，点按重试")
+        case nil:
+            Button {
+                manager.enqueue(album: album, chapter: ch, position: position)
+            } label: {
+                Image(systemName: "arrow.down.circle")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("下载本章")
+        }
     }
 
     private func formatDuration(_ sec: Int) -> String {

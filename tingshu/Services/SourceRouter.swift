@@ -71,6 +71,17 @@ actor SourceRouter {
         }
     }
 
+    /// 分页搜索（橘听）：听友接口每页 10 条、has_more 透传；
+    /// 其余源无分页，只有第一页（现已单源锁定听友，此为兼容兜底）。
+    func search(src: String, keyword: String, page: Int) async throws -> PagedResult<Album> {
+        if src == SourceRegistry.TINGYOU {
+            try RemoteSources.check(src)
+            return try await albumRepository.search(keyword: keyword, page: page)
+        }
+        guard page <= 1 else { return PagedResult(items: [], hasMore: false) }
+        return PagedResult(items: try await search(src: src, keyword: keyword), hasMore: false)
+    }
+
     // MARK: - 详情
 
     func albumDetail(src: String, albumId: Int64, detailPath: String? = nil) async throws -> Album {

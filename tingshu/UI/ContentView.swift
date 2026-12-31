@@ -43,7 +43,10 @@ struct ContentView: View {
             VStack {
                 Spacer()
                 MiniPlayerBar(onTap: { showPlayer = true })
-                    .padding(.bottom, 49)
+                    // iOS 26 浮动底栏上方留呼吸间距，避免与底栏重叠；
+                    // 搜索 Tab 底部原生搜索框展开时再抬高一档，不挡搜索框。
+                    .padding(.bottom, selectedTab == 3 ? 128 : 72)
+                    .animation(.easeInOut(duration: 0.25), value: selectedTab)
             }
             .ignoresSafeArea(.keyboard)
 

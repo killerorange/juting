@@ -30,10 +30,11 @@ struct HistoryScreen: View {
                                     }
                                 }
                         }
-                    }.padding(.horizontal).padding(.top, 8).padding(.bottom, 84)
+                    }.padding(.horizontal).padding(.top, 8).padding(.bottom, 108)
                 }
             }
         }
+        .background(Color(uiColor: .systemGroupedBackground))
         .navigationTitle("听书历史")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

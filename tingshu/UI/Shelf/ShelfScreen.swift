@@ -161,7 +161,7 @@ struct ShelfScreen: View {
                             }
                         }
                     }
-                    .padding(.horizontal).padding(.top, 8).padding(.bottom, 84)
+                    .padding(.horizontal).padding(.top, 8).padding(.bottom, 108)
                     .frame(maxWidth: .infinity, minHeight: geometry.size.height, alignment: .top)
                     .background {
                         // 只有书籍之外的空白接收取消手势，滚动和点击书籍不会触发。

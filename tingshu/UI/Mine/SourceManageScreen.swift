@@ -157,7 +157,7 @@ final class SourceManageModel {
     }
     private let defaults: [Row] = [
         Row(id: SourceRegistry.BILI, name: "B站", note: nil),
-        Row(id: SourceRegistry.TINGYOU, name: "听友", note: nil),
+        Row(id: SourceRegistry.TINGYOU, name: "默认源", note: nil),
         Row(id: SourceRegistry.YTYSXS, name: "悦听", note: nil),
         Row(id: SourceRegistry.CHILDREN, name: "儿童", note: nil),
         Row(id: SourceRegistry.QINGTING, name: "蜻蜓", note: "无VIP破解"),

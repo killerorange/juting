@@ -96,7 +96,7 @@ private final class SourceGatewayDelegate: NSObject, URLSessionTaskDelegate {
 }
 
 struct TingyouNetworkFailure: LocalizedError {
-    var errorDescription: String? { "听友暂时连接不上，请检查网络后重试" }
+    var errorDescription: String? { "暂时连接不上，请检查网络后重试" }
 }
 
 actor APIClient {

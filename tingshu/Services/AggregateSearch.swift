@@ -17,6 +17,16 @@ import Observation
 /// ② 每源结果一到就按固定序回填并通过 onPartial 增量上屏（不破坏 fixed order）。
 protocol SourceSearching {
     func search(src: String, keyword: String) async throws -> [Album]
+    /// 分页搜索（橘听）：听友接口每页 10 条、响应带 has_more；
+    /// 不支持分页的源走默认实现（只有第一页）。
+    func search(src: String, keyword: String, page: Int) async throws -> PagedResult<Album>
+}
+
+extension SourceSearching {
+    func search(src: String, keyword: String, page: Int) async throws -> PagedResult<Album> {
+        guard page <= 1 else { return PagedResult(items: [], hasMore: false) }
+        return PagedResult(items: try await search(src: src, keyword: keyword), hasMore: false)
+    }
 }
 
 extension SourceRouter: SourceSearching {}
@@ -46,6 +56,10 @@ struct AggregateSearchOutcome: Sendable {
     var settledSourceCount: Int { searchedSources.count - pendingSourceCount }
     /// 尚未返回的源数
     var pendingSourceCount: Int = 0
+    /// 任一参与源还有下一页（橘听搜索分页）
+    var hasMore: Bool = false
+    /// 本轮请求的页码
+    var page: Int = 1
 }
 
 /// 仅在本次运行中保留延迟和结果，不保存关键词。旧请求不能覆盖较新的状态。
@@ -80,6 +94,7 @@ struct AggregateSearcher {
     ///   - onPartial: 增量回填回调（MainActor）：每返回一个源就回调一次当前已聚合的结果，
     ///     供 UI 先把快的源上屏；回调里的 albums 仍是固定序（未返回的源按空处理）。
     func search(keyword: String,
+                page: Int = 1,
                 limitingTo targets: Set<String>? = nil,
                 timeout: Duration = AggregateSearcher.perSourceTimeout,
                 onPartial: (@MainActor (AggregateSearchOutcome) -> Void)? = nil) async -> AggregateSearchOutcome {
@@ -89,15 +104,15 @@ struct AggregateSearcher {
         // - 结果仍按 searchSources 固定序拼接（回填数组按启动序遍历组装）
         // - 单源失败收名、allFailed 语义与串行版一致
         let searcher = self.searcher
-        var results: [Result<[Album], Error>?] = Array(repeating: nil, count: sources.count)
-        await withTaskGroup(of: (Int, Result<[Album], Error>).self) { group in
+        var results: [Result<PagedResult<Album>, Error>?] = Array(repeating: nil, count: sources.count)
+        await withTaskGroup(of: (Int, Result<PagedResult<Album>, Error>).self) { group in
             for (idx, src) in sources.enumerated() {
                 group.addTask {
                     // build 51 · P1-1：单源限时 3s——超时视为该源失败，
                     // 不再让一个慢源把整轮搜索拖到 46.5s。
                     let start = Date()
                     let result = await Self.boundedSearch(
-                        searcher: searcher, src: src, keyword: keyword, timeout: timeout)
+                        searcher: searcher, src: src, keyword: keyword, page: page, timeout: timeout)
                     let elapsed = Int(Date().timeIntervalSince(start) * 1000)
                     if !Task.isCancelled {
                         let success: Bool
@@ -114,24 +129,26 @@ struct AggregateSearcher {
                 results[idx] = result
                 // build 51 · P1-1：增量回填——先到的源先上屏
                 if let onPartial {
-                    let partial = Self.snapshot(results: results, sources: sources)
+                    let partial = Self.snapshot(results: results, sources: sources, page: page)
                     await onPartial(partial)
                 }
             }
         }
-        return Self.snapshot(results: results, sources: sources)
+        return Self.snapshot(results: results, sources: sources, page: page)
     }
 
     /// 按固定序把已回填的结果组装成 outcome（未返回的源按 pending 计）
-    private static func snapshot(results: [Result<[Album], Error>?],
-                                 sources: [String]) -> AggregateSearchOutcome {
+    private static func snapshot(results: [Result<PagedResult<Album>, Error>?],
+                                 sources: [String], page: Int) -> AggregateSearchOutcome {
         var albums: [Album] = []
         var failed: [String] = []
         var pending = 0
+        var hasMore = false
         for (idx, result) in results.enumerated() {
             switch result {
-            case .success(let items)?:
-                albums.append(contentsOf: items)
+            case .success(let paged)?:
+                albums.append(contentsOf: paged.items)
+                hasMore = hasMore || paged.hasMore
             case .failure:
                 failed.append(SourceRegistry.displayName(src: sources[idx]))
             case nil:
@@ -144,6 +161,8 @@ struct AggregateSearcher {
             searchedSources: sources
         )
         outcome.pendingSourceCount = pending
+        outcome.hasMore = hasMore
+        outcome.page = page
         return outcome
     }
 
@@ -153,13 +172,14 @@ struct AggregateSearcher {
     private static func boundedSearch(searcher: SourceSearching,
                                       src: String,
                                       keyword: String,
-                                      timeout: Duration) async -> Result<[Album], Error> {
+                                      page: Int,
+                                      timeout: Duration) async -> Result<PagedResult<Album>, Error> {
         let once = OneShotBox()
-        return await withCheckedContinuation { (cont: CheckedContinuation<Result<[Album], Error>, Never>) in
+        return await withCheckedContinuation { (cont: CheckedContinuation<Result<PagedResult<Album>, Error>, Never>) in
             Task {
                 do {
-                    let items = try await searcher.search(src: src, keyword: keyword)
-                    if once.claim() { cont.resume(returning: .success(items)) }
+                    let paged = try await searcher.search(src: src, keyword: keyword, page: page)
+                    if once.claim() { cont.resume(returning: .success(paged)) }
                 } catch {
                     if once.claim() { cont.resume(returning: .failure(error)) }
                 }

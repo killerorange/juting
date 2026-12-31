@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import AVFoundation
 import MediaPlayer
+import UIKit
 import Combine
 import UniformTypeIdentifiers
 
@@ -926,6 +927,10 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
     var currentChapterTitle: String = ""
     var currentAlbumTitle: String = ""
     var coverUrl: String? = nil
+    /// 锁屏 / 控制中心封面：与 coverUrl 一一对应，切书即失效防串图。
+    @ObservationIgnored private var nowPlayingArtwork: MPMediaItemArtwork?
+    @ObservationIgnored private var artworkCoverUrl: String?
+    @ObservationIgnored private var artworkLoadTask: Task<Void, Never>?
     /// build 21 · 反馈 1：播放模式（顺序/单曲循环/列表循环），UserDefaults 持久化。
     private(set) var playMode: PlayMode = PlayMode(rawValue: UserDefaults.standard.integer(forKey: "play_mode")) ?? .sequence
     private static let playModeKey = "play_mode"
@@ -1104,8 +1109,8 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         var info: [String: Any] = [:]
         info[MPMediaItemPropertyTitle] = currentChapterTitle
         info[MPMediaItemPropertyArtist] = currentAlbumTitle
-        if let url = coverUrl, let imgURL = URL(string: url) {
-            // async load handled separately
+        if let nowPlayingArtwork {
+            info[MPMediaItemPropertyArtwork] = nowPlayingArtwork
         }
         info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? speed : 0.0
         info[MPMediaItemPropertyPlaybackDuration] = Double(durationMs) / 1000.0
@@ -1169,10 +1174,73 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
         info[MPMediaItemPropertyTitle] = currentChapterTitle
         info[MPMediaItemPropertyArtist] = currentAlbumTitle
+        // artwork 只认当前书的：切书后旧图已清，不会串到新书锁屏卡。
+        if let nowPlayingArtwork, artworkCoverUrl == coverUrl {
+            info[MPMediaItemPropertyArtwork] = nowPlayingArtwork
+        } else {
+            info.removeValue(forKey: MPMediaItemPropertyArtwork)
+        }
         info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? speed : 0.0
         info[MPMediaItemPropertyPlaybackDuration] = Double(durationMs) / 1000.0
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = Double(currentPositionMs) / 1000.0
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    /// 锁屏封面加载：复用 CoverImageCache（内存/磁盘/重试/证书白名单与网格封面一致）。
+    /// 内存命中同步回填；未命中异步加载，失败按封面视图口径 4s / 12s 再试两轮，
+    /// 仍失败保留系统占位，下次 prepareQueue / play 再触发。切书取消旧任务防串图。
+    private func refreshNowPlayingArtwork() {
+        guard let coverUrl, let url = URL(string: coverUrl) else {
+            artworkLoadTask?.cancel()
+            artworkLoadTask = nil
+            nowPlayingArtwork = nil
+            artworkCoverUrl = nil
+            updateNowPlaying()
+            return
+        }
+        if artworkCoverUrl == coverUrl, nowPlayingArtwork != nil || artworkLoadTask != nil {
+            return
+        }
+        artworkLoadTask?.cancel()
+        nowPlayingArtwork = nil
+        artworkCoverUrl = coverUrl
+        updateNowPlaying()
+        if let hit = CoverImageCache.shared.cached(for: url) {
+            setNowPlayingArtwork(hit, for: coverUrl)
+            return
+        }
+        let source = currentAlbum?.source
+        artworkLoadTask = Task { [weak self] in
+            var loaded: UIImage?
+            for delay: UInt64 in [0, 4, 12] {
+                if delay > 0 {
+                    do { try await Task.sleep(nanoseconds: delay * 1_000_000_000) }
+                    catch { return }
+                }
+                loaded = await CoverImageCache.shared.image(for: url, source: source)
+                if loaded != nil || Task.isCancelled { break }
+            }
+            await MainActor.run { [weak self] in
+                guard let self, !Task.isCancelled, self.coverUrl == coverUrl else { return }
+                self.artworkLoadTask = nil
+                if let loaded {
+                    self.setNowPlayingArtwork(loaded, for: coverUrl)
+                } else {
+                    // 失败清标记，允许下次起播重试；不留半成品 artwork。
+                    self.artworkCoverUrl = nil
+                }
+            }
+        }
+    }
+
+    private func setNowPlayingArtwork(_ image: UIImage, for coverUrl: String) {
+        guard self.coverUrl == coverUrl else { return }
+        // boundsSize 用图实际尺寸（缓存层已缩至长边 600px）；requestHandler
+        // 可能在任意线程被系统调用，只返回捕获的不可变 UIImage，线程安全。
+        let size = image.size
+        nowPlayingArtwork = MPMediaItemArtwork(boundsSize: size) { _ in image }
+        artworkCoverUrl = coverUrl
+        updateNowPlaying()
     }
 
     /// 起始章语义（build 54 · 需求 a/c：把 b36 的「双语义靠 index 优先匹配蒙混」显式化）。
@@ -1217,6 +1285,7 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         }
         currentAlbumTitle = album.title
         coverUrl = album.coverUrl
+        refreshNowPlayingArtwork()
         loadCurrentChapter(startPosMs: startPosMs, autoPlay: false, silentWrite: silentWrite)
     }
 
@@ -1363,7 +1432,11 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         guard let url = URL(string: uri) else { return }
         // 预缓存命中直接走本地文件，不经过占位 URI / resourceLoader——
         // 换章时无需重新解析签名直链，也无 CDN 抖动窗口。
-        let cachedFile = ChapterAudioCache.shared.cachedFileURL(forKey: uri)
+        // 橘听：已下载章节优先离线播放，其次预缓存。
+        let downloadedFile = ChapterDownloadManager.localFileURL(
+            src: currentAlbum?.source ?? "", albumId: currentAlbum?.albumId ?? 0,
+            chapterIdx: ch.index)
+        let cachedFile = downloadedFile ?? ChapterAudioCache.shared.cachedFileURL(forKey: uri)
         let asset = AVURLAsset(url: cachedFile ?? url)
         if cachedFile == nil {
             loaderLock.lock()
@@ -2249,6 +2322,7 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         // 解除静默装载期的写历史抑制（放在 guard 之前：即便条目尚未就绪，收听意图已成立，
         // 之后的暂停 / 退页 / 周期拍都属真实收听，应当落历史）。
         releaseHistorySuppression()
+        refreshNowPlayingArtwork()
         guard player.currentItem != nil else { return }
         if let lastPause, durationMs > 0 {
             let offset = ListeningLibrary.resume(currentPositionMs, since: lastPause)
@@ -2283,7 +2357,11 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
     private func settleListeningSession() {
         guard listenStartMs > 0 else { return }
         let elapsed = Int64(Date().timeIntervalSince1970 * 1000) - listenStartMs
-        if elapsed > 0 { listeningTimeStore.addSession(elapsed) }
+        if elapsed > 0 {
+            listeningTimeStore.addSession(elapsed,
+                                          bookKey: currentAlbum?.listeningKey,
+                                          bookTitle: currentAlbum?.title)
+        }
         listenStartMs = 0
     }
 

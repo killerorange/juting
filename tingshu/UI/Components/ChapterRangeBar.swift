@@ -51,8 +51,9 @@ struct ChapterRangeBar: View {
                                 .font(.subheadline.weight(.medium)).monospacedDigit()
                                 .fixedSize()
                                 .padding(.horizontal, 12).padding(.vertical, 8)
-                                .foregroundStyle(active ? Color.white : Color.primary)
-                                .background(active ? Color.accentColor : Color(.secondarySystemFill), in: Capsule())
+                                .foregroundStyle(active ? Color(uiColor: .systemBackground) : Color.primary)
+                                .background(active ? Color.primary : Color.clear, in: Capsule())
+                                .glassCapsule(interactive: !active, enabled: !active)
                                 .frame(minHeight: 44)
                                 .contentShape(Rectangle())
                         }

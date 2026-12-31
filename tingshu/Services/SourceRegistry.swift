@@ -93,7 +93,7 @@ enum SourceRegistry {
 
     static func displayName(src: String) -> String {
         switch src {
-        case TINGYOU: return "听友"
+        case TINGYOU: return "" // 橘听：个人自用，不显示来源名
         case IMPORT: return "导入"
         case BILI: return "B站"
         case YTYSXS: return "悦听"
@@ -101,7 +101,7 @@ enum SourceRegistry {
         case LIZHI_RSS: return "荔枝"
         case QINGTING: return "蜻蜓" // 存量书架兼容，不在可选清单中展示
         case WUYU_QINGTING: return "蜻蜓"
-        case TINGYOU_WEB: return "听友网站"
+        case TINGYOU_WEB: return "" // 橘听：同上
         case CHILDREN: return "儿童"
         case TINGYOU_QINGTING: return "蜻蜓"
         default: return msrcSources[src]?.name ?? src

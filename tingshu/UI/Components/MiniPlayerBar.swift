@@ -87,9 +87,8 @@ struct MiniPlayerBar: View {
                         Button(ListeningLibrary.rate(s)) { pm?.speed = s }
                     }
                 }
-                .background(.ultraThinMaterial)
-                .clipShape(RoundedRectangle(cornerRadius: 16))
-                .shadow(radius: 4)
+                .glassCard(cornerRadius: 22)
+                .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
                 .padding(.horizontal, 12)
             }
         }

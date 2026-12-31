@@ -217,7 +217,7 @@ actor AlbumRepository: PlaybackHistoryRecording {
     func rank(section: String, page: Int) async throws -> PagedResult<Album> {
         let resp: RankResponse = try await apiClient.get("rank", queries: ["section": section, "page": String(page)])
         let albums = resp.items.map { $0.toDomain() }
-        return PagedResult(items: albums, hasMore: resp.hasMore ?? false)
+        return PagedResult(items: albums, hasMore: resp.hasMore ?? (albums.count >= (resp.pageSize ?? 30)))
     }
 
     func category(page: Int, catId: Int? = nil, typeId: Int? = nil, status: Int? = nil, sort: String? = nil) async throws -> PagedResult<Album> {
@@ -228,7 +228,7 @@ actor AlbumRepository: PlaybackHistoryRecording {
         if let so = sort { q["sort"] = so }
         let resp: CategoryResponse = try await apiClient.get("category", queries: q)
         let albums = resp.data.map { $0.toDomain() }
-        return PagedResult(items: albums, hasMore: (resp.page ?? 0) < (resp.pages ?? 0))
+        return PagedResult(items: albums, hasMore: resp.pages.map { page < $0 } ?? (albums.count >= 20))
     }
 
     func filters() async throws -> Filters {
