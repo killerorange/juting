@@ -11,8 +11,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.killerorange.juting
-        MARKETING_VERSION: 1.0.10
-        CURRENT_PROJECT_VERSION: 10
+        MARKETING_VERSION: 1.0.11
+        CURRENT_PROJECT_VERSION: 11
         INFOPLIST_FILE: tingshu/Info.plist
         SWIFT_VERSION: "5.0"
         SWIFT_STRICT_CONCURRENCY: minimal
@@ -62,8 +62,8 @@ targets:
             UTTypeConformsTo:
               - public.audio
               - public.data
-        CFBundleShortVersionString: "1.0.10"
-        CFBundleVersion: "10"
+        CFBundleShortVersionString: "1.0.11"
+        CFBundleVersion: "11"
         CFBundleIconName: AppIcon
         CFBundleIcons:
           CFBundlePrimaryIcon:
