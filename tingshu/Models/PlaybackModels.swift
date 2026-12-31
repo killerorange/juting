@@ -35,22 +35,26 @@ enum PlayMode: Int, Sendable, CaseIterable, Identifiable {
     case sequence = 0
     case repeatOne = 1
     case repeatAll = 2
+    /// v1.3.0 连播模式：播完本章停（不自动进下一章）。
+    case stopAfterChapter = 3
 
     var id: Int { rawValue }
 
     var displayName: String {
         switch self {
-        case .sequence: return "顺序播放"
-        case .repeatOne: return "单曲循环"
+        case .sequence: return "顺序连播"
+        case .repeatOne: return "单章循环"
         case .repeatAll: return "列表循环"
+        case .stopAfterChapter: return "播完本章停"
         }
     }
 
     var symbolName: String {
         switch self {
-        case .sequence: return "arrow.right"
+        case .sequence: return "repeat"
         case .repeatOne: return "repeat.1"
         case .repeatAll: return "repeat"
+        case .stopAfterChapter: return "stop.circle"
         }
     }
 }
