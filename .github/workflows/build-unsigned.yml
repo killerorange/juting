@@ -161,6 +161,16 @@ jobs:
           PYEOF
           APP=$(dirname "$PLIST")
           test -f "$APP/Assets.car"
+          # 自动测试只进独立测试目标：正式 IPA 内不得有任何测试包/测试代码痕迹
+          if find verify-ipa -iname '*xctest*' -o -iname '*AutoTests*' | grep -q .; then
+            echo "::error::测试文件混入正式 IPA"
+            find verify-ipa -iname '*xctest*' -o -iname '*AutoTests*'
+            exit 1
+          fi
+          echo "OK 正式 IPA 无测试包"
+          IPA_BYTES=$(stat -f%z "artifact/$IPA_NAME")
+          BASELINE=1762038
+          echo "IPA 字节: $IPA_BYTES（v1.1.0 基准 $BASELINE，差 $((IPA_BYTES - BASELINE))）"
 
       - name: Upload artifact
         if: success()
@@ -170,6 +180,67 @@ jobs:
           path: artifact/${{ env.IPA_NAME }}
           if-no-files-found: error
           retention-days: 14
+
+      # 自动测试（推广接入，照橘记试点）：IPA 已打包上传后才跑，测试失败
+      # 不阻止 IPA 产物（上面已上传），但让 job 变红定位；打 tag 发版时
+      # release job needs build，测试不过不发 Release。
+      # 截图/日志/录屏随 test-results 产物上传。
+      - name: Run simulator tests
+        run: |
+          set -o pipefail
+          UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json,sys
+          data=json.load(sys.stdin)
+          for runtime, devices in data['devices'].items():
+              if 'iOS' not in runtime: continue
+              for d in devices:
+                  if d.get('isAvailable') and 'iPhone' in d['name']:
+                      print(d['udid']); raise SystemExit
+          ")
+          echo "Simulator UDID: $UDID"
+          test -n "$UDID"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b || true
+          xcrun simctl io "$UDID" recordVideo --codec=h264 --force ui-test-recording.mp4 &
+          echo $! > record.pid
+          sleep 2
+          set +e
+          xcodebuild test \
+            -project tingshu.xcodeproj \
+            -scheme tingshu \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath build-test \
+            -resultBundlePath TestResults.xcresult \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee test.log
+          TEST_STATUS=${PIPESTATUS[0]}
+          set -e
+          kill -INT "$(cat record.pid)" || true
+          wait "$(cat record.pid)" || true
+          ls -lh ui-test-recording.mp4 || echo "录屏文件未生成"
+          exit $TEST_STATUS
+
+      - name: Export test screenshots
+        if: always()
+        run: |
+          mkdir -p screenshots
+          xcrun xcresulttool export attachments \
+            --path TestResults.xcresult \
+            --output-path screenshots || echo "截图导出失败，xcresult 里仍有附件"
+          ls -R screenshots || true
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: |
+            TestResults.xcresult
+            screenshots
+            test.log
+            ui-test-recording.mp4
+          retention-days: 14
+          if-no-files-found: ignore
 
       - name: Upload build logs
         if: always()
@@ -200,12 +271,14 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: 橘听 ${{ github.ref_name }}
           body: |
-            橘听 v1.1.0（未签名 IPA，自签安装，最低 iOS 18）。
+            橘听 v1.1.1（未签名 IPA，自签安装，最低 iOS 18）。
 
-            本版新增：
-            1. 边听边看字幕：播放页工具行新增「字幕」开关，开启后封面下方玻璃字幕卡实时滚动显示识别文字，自动跟随播放。
-            2. 识别在设备支持时走端侧语音识别，不上传音频；取流旁路正在播放的声音，不与在线播放抢流量。
-            3. 暂停字幕停、继续恢复；切章/seek 清空重识别；关闭即消失，播放不受影响。首次开启需允许语音识别权限。
+            本版更新：
+            1. 字幕识别提速：双引擎识别，iOS 26 优先系统新识别模型（端侧、流式出字）；模型未装时先用优化版基础识别出字、后台下载模型后无缝切换，下载或启动失败自动降级，不反复重试。
+            2. 字幕不丢字：识别准备、轮换与引擎切换期间音频排队不丢；启动等取流就绪；基础识别改为更勤轮换、尾随刷新，越听越慢和句尾丢失一并整改。
+            3. 接入自动测试：逻辑测试与模拟器 UI 点按截图随构建运行，先打包再测、测试不过不发版；测试代码只进独立测试目标，不进正式 IPA。
+
+            暂停字幕停、继续恢复；切章/seek 清空重识别；关闭即消失，播放不受影响。首次开启字幕需允许语音识别权限。
 
             基于开源项目 tangxl00/tingshu（MIT 协议）改造，署名见仓库 LICENSE 与应用内「设置」页。
           files: ./artifact/*.ipa
