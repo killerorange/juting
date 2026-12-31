@@ -28,13 +28,15 @@ final class JutingAutoUITests: XCTestCase {
     }
 
     func testMainFlowWithScreenshots() {
-        // 1) 书架首屏：种子书 + 迷你播放条（第 3 章续听态）
+        // 1) 听书页首屏（v1.3.0 底栏听书/设置+搜索圆圈）：
+        // 大标题听书 + 分段胶囊书架|发现，书架段种子书 + 迷你播放条
         let seedBook = element("shelf_book_uitest:990001")
         XCTAssertTrue(seedBook.waitForExistence(timeout: 10), "书架种子书未出现")
-        XCTAssertTrue(app.tabBars.buttons["书架"].exists)
-        XCTAssertTrue(app.tabBars.buttons["发现"].exists)
+        XCTAssertTrue(app.tabBars.buttons["听书"].exists)
         XCTAssertTrue(app.tabBars.buttons["设置"].exists)
-        screenshot("01-shelf")
+        XCTAssertTrue(element("segment_shelf").exists)
+        XCTAssertTrue(element("segment_discover").exists)
+        screenshot("01-listening-shelf")
 
         // 2) 详情页：爱心为已加入态（移出书架），点按切到未加入再切回
         seedBook.tap()
@@ -92,11 +94,17 @@ final class JutingAutoUITests: XCTestCase {
         XCTAssertTrue(element("mini_next_chapter").exists, "迷你栏下一章钮未出现")
         screenshot("05b-mini-player")
 
-        // 4) 发现页（只断言页面骨架，不等实时榜单数据）
-        app.tabBars.buttons["发现"].tap()
-        XCTAssertTrue(app.navigationBars["发现"].waitForExistence(timeout: 10),
-                      "发现页未出现")
-        screenshot("06-discover")
+        // 4) 听书页…菜单（下载/听书历史/书架管理）截图后收起，
+        // 再切发现分段（只断言页面骨架，不等实时榜单数据）
+        element("listening_home_more").tap()
+        XCTAssertTrue(app.buttons["下载"].waitForExistence(timeout: 5),
+                      "听书页…菜单未出现")
+        screenshot("06-listening-more-menu")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        element("segment_discover").tap()
+        XCTAssertTrue(element("segment_discover").waitForExistence(timeout: 5))
+        screenshot("06b-listening-discover")
+        element("segment_shelf").tap()
 
         // 5) 设置页资料卡 → 收听统计
         // 顺序注意：搜索放最后。iOS 26 点搜索圆圈后底栏形变成搜索框，
