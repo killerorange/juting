@@ -337,13 +337,12 @@ struct AlbumScreen: View {
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
+                // 只放图标，单层玻璃圆钮由系统工具栏提供，与左上返回钮
+                // 同尺寸同材质；自加 glassSurface 会叠成双层圆圈灰底。
                 Button { toggleFavorite() } label: {
                     Image(systemName: isFavorite ? "heart.fill" : "heart")
                         .foregroundStyle(isFavorite ? Color.accentColor : Color.secondary)
-                        .frame(width: 40, height: 40)
-                        .glassSurface(in: Circle(), interactive: true)
                 }
-                .buttonStyle(.plain)
                 .accessibilityLabel(isFavorite ? "移出书架" : "加入书架")
                 .accessibilityIdentifier("album_favorite_toggle")
             }
