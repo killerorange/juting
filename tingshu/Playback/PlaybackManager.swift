@@ -1521,6 +1521,15 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         }
         currentChapterTitle = ch.title
         currentChapterIdx = currentChapters.firstIndex(where: { $0.chapterId == ch.chapterId }) ?? currentChapterIdx
+        // 文稿：切章取消旧章等下载的在线生成；已下载章转写后台继续。
+        if let album = currentAlbum {
+            let transcriptKey = ChapterDownloadManager.key(
+                src: album.source, albumId: album.albumId, chapterIdx: ch.index)
+            DispatchQueue.main.async {
+                ChapterTranscriptManager.shared.chapterChanged(
+                    currentKey: transcriptKey)
+            }
+        }
         // 自动下载后续章（设置默认关）：真播放装载时排队其后 N 章，
         // 静默装载/镜像重建不触发；已下载/排队中由下载队列自身去重跳过。
         if autoPlay, !silentWrite, !keepMirrorChain,
