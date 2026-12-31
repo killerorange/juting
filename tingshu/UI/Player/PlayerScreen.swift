@@ -276,7 +276,8 @@ struct PlayerScreen: View {
                 }
             }
             .onChange(of: currentIndex) { _, newIndex in
-                if let newIndex,
+                // 句子少时内容不满一屏，scrollTo 居中会把列表推偏留白。
+                if document.sentences.count > 8, let newIndex,
                    document.sentences.indices.contains(newIndex) {
                     withAnimation(.easeInOut(duration: 0.25)) {
                         proxy.scrollTo(document.sentences[newIndex].id,
@@ -285,7 +286,7 @@ struct PlayerScreen: View {
                 }
             }
             .onAppear {
-                if let currentIndex,
+                if document.sentences.count > 8, let currentIndex,
                    document.sentences.indices.contains(currentIndex) {
                     proxy.scrollTo(document.sentences[currentIndex].id,
                                    anchor: .center)
