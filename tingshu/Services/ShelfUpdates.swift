@@ -19,19 +19,24 @@ final class ShelfUpdates {
     /// 追更检查节流：启动查一次，之后进书架至少间隔 6 小时才再查。
     static let minCheckInterval: TimeInterval = 6 * 3600
 
+    /// 节流判定纯函数：从未查过可查；距上次满 6 小时可查；
+    /// 时间戳在未来（时钟回拨）不查。自动测试与生产共用。
+    static func shouldCheck(lastCheckAt: Date?, now: Date = Date()) -> Bool {
+        guard let lastCheckAt else { return true }
+        return now.timeIntervalSince(lastCheckAt) >= minCheckInterval
+    }
+
     func startIfNeeded(container: AppContainer) {
         guard !started else { return }
         started = true
         // 节流时间戳持久化：6 小时内重启也不重复查。
-        if let lastCheckAt,
-           Date().timeIntervalSince(lastCheckAt) < Self.minCheckInterval { return }
+        guard Self.shouldCheck(lastCheckAt: lastCheckAt) else { return }
         run(container: container)
     }
 
     /// 进书架时调用：距上次检查不足 6 小时直接跳过，不频繁请求。
     func refreshIfStale(container: AppContainer) {
-        if let lastCheckAt,
-           Date().timeIntervalSince(lastCheckAt) < Self.minCheckInterval { return }
+        guard Self.shouldCheck(lastCheckAt: lastCheckAt) else { return }
         started = true
         run(container: container)
     }
