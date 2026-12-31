@@ -252,13 +252,18 @@ struct ListeningTrendScreen: View {
         let base = periodBaseDate
         switch period {
         case .day:
+            // 日档按 2 小时聚合 12 根宽柱（24 根细柱太密不好看）：
+            // 小时桶两两相加，标签 0/6/12/18时对齐对应柱。
             let hourly = store?.hourlyMs ?? [:]
             let day = Self.dayKey(base)
-            return (0..<24).map { h in
-                Bar(id: h,
+            return (0..<12).map { i in
+                let h = i * 2
+                let ms = (hourly[String(format: "%@-%02d", day, h)] ?? 0)
+                    + (hourly[String(format: "%@-%02d", day, h + 1)] ?? 0)
+                return Bar(id: i,
                     label: [0, 6, 12, 18].contains(h) ? "\(h)时" : "",
-                    detailLabel: "\(h):00 – \(h + 1):00",
-                    ms: hourly[String(format: "%@-%02d", day, h)] ?? 0)
+                    detailLabel: "\(h):00 – \(h + 2):00",
+                    ms: ms)
             }
         case .week:
             let names = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
@@ -273,7 +278,9 @@ struct ListeningTrendScreen: View {
             return (1...days).map { d in
                 let date = cal.date(byAdding: .day, value: d - 1, to: base) ?? base
                 return Bar(id: d,
-                           label: [1, 8, 15, 22, 29].contains(d) ? "\(d)" : "",
+                           // 月视图柱下不显示日期数字（照橘读/Zest），
+                           // 点柱子气泡仍显示日期+时长（detailLabel）。
+                           label: "",
                            detailLabel: Self.monthDay(date),
                            ms: daily[Self.dayKey(date)] ?? 0)
             }
@@ -308,20 +315,20 @@ struct ListeningTrendScreen: View {
                    !bars.isEmpty {
                     let center = geo.size.width * (CGFloat(idx) + 0.5) / CGFloat(bars.count)
                     Text("\(selected.detailLabel) · \(Self.durationText(selected.ms))")
-                        .font(.subheadline.bold()).foregroundStyle(.white)
-                        .padding(.horizontal, 12).padding(.vertical, 6)
-                        .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 8))
+                        .font(.caption.bold()).foregroundStyle(.white)
+                        .padding(.horizontal, 10).padding(.vertical, 4)
+                        .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 7))
                         .fixedSize()
-                        .position(x: min(max(center, 70), geo.size.width - 70), y: 16)
+                        .position(x: min(max(center, 62), geo.size.width - 62), y: 12)
                 }
             }
-            .frame(height: 36)
+            .frame(height: 28)
             HStack(alignment: .bottom, spacing: bars.count > 14 ? 2 : 6) {
                 ForEach(bars) { bar in
                     VStack(spacing: 4) {
-                        RoundedRectangle(cornerRadius: 3)
+                        RoundedRectangle(cornerRadius: bars.count <= 12 ? 5 : 3)
                             .fill(bar.ms > 0 ? Color.accentColor : Color(uiColor: .systemGray5))
-                            .frame(height: max(3, 110 * CGFloat(bar.ms) / CGFloat(maxMs)))
+                            .frame(height: max(4, 110 * CGFloat(bar.ms) / CGFloat(maxMs)))
                         if !bar.label.isEmpty {
                             Text(bar.label).font(.caption2).foregroundStyle(.secondary)
                                 .lineLimit(1).minimumScaleFactor(0.6)
@@ -341,7 +348,7 @@ struct ListeningTrendScreen: View {
     private var defaultBarId: Int {
         let now = Date()
         switch period {
-        case .day: return offset == 0 ? cal.component(.hour, from: now) : 23
+        case .day: return offset == 0 ? cal.component(.hour, from: now) / 2 : 11
         case .week: return offset == 0 ? (cal.component(.weekday, from: now) + 5) % 7 : 6
         case .month:
             return offset == 0 ? cal.component(.day, from: now)
@@ -558,8 +565,9 @@ private struct ShareCardView: View {
             ForEach(bars) { bar in
                 VStack(spacing: 6) {
                     RoundedRectangle(cornerRadius: 5)
-                        .fill(bar.ms == maxMs && bar.ms > 0
-                              ? Color.accentColor : Color.accentColor.opacity(0.35))
+                        .fill(bar.ms == 0 ? Color(uiColor: .systemGray5)
+                              : bar.ms == maxMs ? Color.accentColor
+                              : Color.accentColor.opacity(0.35))
                         .frame(height: max(6, 110 * CGFloat(bar.ms) / CGFloat(maxMs)))
                     if bars.count <= 14, !bar.label.isEmpty {
                         Text(bar.label).font(.caption2).foregroundStyle(.secondary)

@@ -39,10 +39,41 @@ struct LibraryArchive: Codable {
         let done: [String]
         let marks: [ListeningMark]
     }
+    /// v2 新增：收听统计（各字典逐键取较大值合并，不重复累加）。
+    struct Stats: Codable {
+        var totalMs: Int64
+        var dailyMs: [String: Int64]
+        var hourlyMs: [String: Int64]
+        var bookMs: [String: Int64]
+        var bookDailyMs: [String: Int64]
+        var bookTitles: [String: String]
+        var streakDays: Int
+        var lastListenDay: String?
+    }
+    /// v2 新增：资料卡（名字/签名/头像 JPEG base64，无自定义头像为 nil）。
+    struct Profile: Codable {
+        var name: String?
+        var signature: String?
+        var avatarBase64: String?
+    }
+    /// v2 新增：设置偏好（缺失项导入时不覆盖现值）。
+    struct Preferences: Codable {
+        var themeMode: Int?
+        var shelfGrid: Bool?
+        var shelfByName: Bool?
+        var autoRewind: Bool?
+        var rewindSeconds: Int?
+        var seekStep: Int?
+        var autoDownloadNext: Bool?
+        var autoDownloadCount: Int?
+    }
     var version: Int
     let favorites: [Favorite]
     let histories: [History]
     let books: [Book]
+    var stats: Stats?
+    var profile: Profile?
+    var preferences: Preferences?
 
     @MainActor static func snapshot(_ context: ModelContext) throws -> Self {
         let favorites = try context.fetch(FetchDescriptor<FavoriteModel>()).filter { $0.src != "import" && !Self.retired($0.src) }.map {
@@ -57,20 +88,71 @@ struct LibraryArchive: Codable {
         let books = keys.filter { !$0.hasPrefix("import:") && !Self.retired($0) }.map { key in
             let rate = defaults.float(forKey: "speed_"+key)
             return Book(key: key, group: defaults.string(forKey: "group_"+key) ?? "", pinned: defaults.bool(forKey: "pin_"+key),
-                        rate: (0.5...4).contains(rate) ? rate : 1, done: library.completed(key).map { String($0) }, marks: library.bookmarks(key))
+                        rate: PlaybackManager.clampedSpeed(rate), done: library.completed(key).map { String($0) }, marks: library.bookmarks(key))
         }
-        return Self(version: 1, favorites: favorites, histories: histories, books: books)
+        func intDict(_ key: String) -> [String: Int64] {
+            (defaults.dictionary(forKey: key) as? [String: NSNumber] ?? [:]).mapValues { $0.int64Value }
+        }
+        let stats = Stats(
+            totalMs: Int64(defaults.integer(forKey: "listening_total_ms")),
+            dailyMs: intDict("listening_daily_ms"),
+            hourlyMs: intDict("listening_hourly_ms"),
+            bookMs: intDict("listening_book_ms"),
+            bookDailyMs: intDict("listening_book_daily_ms"),
+            bookTitles: defaults.dictionary(forKey: "listening_book_title") as? [String: String] ?? [:],
+            streakDays: defaults.integer(forKey: "listening_streak_days"),
+            lastListenDay: defaults.string(forKey: "listening_last_day"))
+        let profile = Profile(
+            name: defaults.string(forKey: "profile_name"),
+            signature: defaults.string(forKey: ProfileSignature.storageKey),
+            avatarBase64: ProfileAvatarStore.shared.exportData()?.base64EncodedString())
+        func boolOrNil(_ key: String) -> Bool? {
+            defaults.object(forKey: key) == nil ? nil : defaults.bool(forKey: key)
+        }
+        func intOrNil(_ key: String) -> Int? {
+            defaults.object(forKey: key) == nil ? nil : defaults.integer(forKey: key)
+        }
+        let preferences = Preferences(
+            themeMode: intOrNil(ThemeStore.storageKey),
+            shelfGrid: boolOrNil("shelf_grid"),
+            shelfByName: boolOrNil("shelf_by_name"),
+            autoRewind: boolOrNil("auto_rewind"),
+            rewindSeconds: intOrNil("rewind_seconds"),
+            seekStep: intOrNil("seek_step"),
+            autoDownloadNext: boolOrNil(AutoDownloadSettings.enabledKey),
+            autoDownloadCount: intOrNil(AutoDownloadSettings.countKey))
+        return Self(version: 2, favorites: favorites, histories: histories, books: books,
+                    stats: stats, profile: profile, preferences: preferences)
     }
 
-    @MainActor func merge(_ context: ModelContext) throws {
+    /// 导入前完整校验：任何一项不合法整包拒绝，现有数据不动。
+    func validate() throws {
         func valid(_ key: String) -> Bool {
             !key.hasPrefix("import:") && key.range(of: #"^[\w.-]+:-?\d+$"#,options: .regularExpression) != nil
         }
-        guard version == 1,
+        guard (1...2).contains(version),
               favorites.allSatisfy({ valid($0.key) && !$0.title.isEmpty }),
               histories.allSatisfy({ valid($0.key) && !$0.albumTitle.isEmpty && $0.positionMs >= 0 && $0.positionMs <= 31536000000 && $0.durationMs >= 0 && $0.updatedAt >= 0 }),
               books.allSatisfy({ valid($0.key) && (0.5...4).contains($0.rate) && $0.done.allSatisfy { Int64($0) != nil } && $0.marks.allSatisfy { (0...31536000000).contains($0.position) } })
         else { throw CocoaError(.fileReadCorruptFile) }
+        if let stats {
+            let dicts = [stats.dailyMs, stats.hourlyMs, stats.bookMs, stats.bookDailyMs]
+            guard stats.totalMs >= 0, stats.streakDays >= 0,
+                  dicts.allSatisfy({ $0.values.allSatisfy { $0 >= 0 } })
+            else { throw CocoaError(.fileReadCorruptFile) }
+        }
+        if let avatar = profile?.avatarBase64 {
+            guard avatar.count <= 2_000_000, Data(base64Encoded: avatar) != nil
+            else { throw CocoaError(.fileReadCorruptFile) }
+        }
+        if let count = preferences?.autoDownloadCount {
+            guard AutoDownloadSettings.allowedCounts.contains(count)
+            else { throw CocoaError(.fileReadCorruptFile) }
+        }
+    }
+
+    @MainActor func merge(_ context: ModelContext) throws {
+        try validate()
         var seen = Set(try context.fetch(FetchDescriptor<FavoriteModel>()).map { $0.toAlbum().listeningKey })
         for f in favorites where !Self.retired(f.source) && seen.insert(f.key).inserted {
             context.insert(FavoriteModel(src: f.source, albumId: f.albumId, title: f.title, author: f.author, teller: f.teller, coverUrl: f.coverUrl, chapterCount: f.chapterCount, detailPath: f.detailPath, createdAt: f.createdAt))
@@ -105,74 +187,97 @@ struct LibraryArchive: Codable {
         for b in books where !Self.retired(b.key) {
             defaults.set(b.group, forKey: "group_"+b.key)
             defaults.set(b.pinned, forKey: "pin_"+b.key)
-            defaults.set(b.rate, forKey: "speed_"+b.key)
+            // 旧备份倍速可达 0.5–4：校验仍接受旧区间（不整包拒绝），
+            // 落库时钳制到现行 0.75–2.0。
+            defaults.set(PlaybackManager.clampedSpeed(b.rate), forKey: "speed_"+b.key)
             library.setFinished(b.done.compactMap { Int64($0) }, key: b.key, value: true)
             var ids = Set(library.bookmarks(b.key).map(\.id))
             for mark in b.marks where ids.insert(mark.id).inserted { library.toggle(mark, in: b.key) }
+        }
+        // v2：统计逐键取较大值（重复导入同一备份不翻倍）；资料与偏好以备份为准。
+        if let stats {
+            func mergeDict(_ key: String, _ incoming: [String: Int64]) {
+                var current = defaults.dictionary(forKey: key) as? [String: NSNumber] ?? [:]
+                for (k, v) in incoming {
+                    current[k] = NSNumber(value: max(current[k]?.int64Value ?? 0, v))
+                }
+                defaults.set(current, forKey: key)
+            }
+            defaults.set(max(defaults.integer(forKey: "listening_total_ms"), Int(stats.totalMs)),
+                         forKey: "listening_total_ms")
+            mergeDict("listening_daily_ms", stats.dailyMs)
+            mergeDict("listening_hourly_ms", stats.hourlyMs)
+            mergeDict("listening_book_ms", stats.bookMs)
+            mergeDict("listening_book_daily_ms", stats.bookDailyMs)
+            var titles = defaults.dictionary(forKey: "listening_book_title") as? [String: String] ?? [:]
+            for (k, v) in stats.bookTitles where titles[k] == nil { titles[k] = v }
+            defaults.set(titles, forKey: "listening_book_title")
+            if stats.streakDays > defaults.integer(forKey: "listening_streak_days") {
+                defaults.set(stats.streakDays, forKey: "listening_streak_days")
+                if let day = stats.lastListenDay { defaults.set(day, forKey: "listening_last_day") }
+            }
+        }
+        if let profile {
+            if let name = profile.name, !name.isEmpty { defaults.set(name, forKey: "profile_name") }
+            if let signature = profile.signature, !signature.isEmpty {
+                defaults.set(signature, forKey: ProfileSignature.storageKey)
+            }
+            if let avatar = profile.avatarBase64, let data = Data(base64Encoded: avatar) {
+                _ = ProfileAvatarStore.shared.save(imageData: data)
+            }
+        }
+        if let preferences {
+            if let v = preferences.themeMode { defaults.set(min(max(v, 0), 2), forKey: ThemeStore.storageKey) }
+            if let v = preferences.shelfGrid { defaults.set(v, forKey: "shelf_grid") }
+            if let v = preferences.shelfByName { defaults.set(v, forKey: "shelf_by_name") }
+            if let v = preferences.autoRewind { defaults.set(v, forKey: "auto_rewind") }
+            if let v = preferences.rewindSeconds { defaults.set(v, forKey: "rewind_seconds") }
+            if let v = preferences.seekStep { defaults.set(v, forKey: "seek_step") }
+            if let v = preferences.autoDownloadNext { defaults.set(v, forKey: AutoDownloadSettings.enabledKey) }
+            if let v = preferences.autoDownloadCount { defaults.set(v, forKey: AutoDownloadSettings.countKey) }
         }
         library.revision += 1
     }
 }
 
-private final class NoRedirect: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
-}
 
-private struct BackupFile: FileDocument {
-    static var readableContentTypes: [UTType] { [.json] }
-    let data: Data
-    init(data: Data) { self.data = data }
-    init(configuration: ReadConfiguration) throws { data = configuration.file.regularFileContents ?? Data() }
-    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: data) }
-}
-
-struct LibraryTransfer: View {
+/// 设置「数据备份」：导出单文件经系统分享保存，导入选文件校验后确认合并。
+/// 备份含书架/进度/已听/书签/统计/头像签名/偏好，不含下载的音频文件。
+struct DataBackupScreen: View {
     @Environment(\.modelContext) private var context
-    @State private var address = ""
-    @State private var login = ""
-    @State private var password = ""
-    @State private var message = ""
-    @State private var busy = false
-    @State private var action = ""
-    @State private var confirm = false
+    @State private var exportURL: URL?
     @State private var importing = false
-    @State private var exporting = false
-    @State private var file = BackupFile(data: Data())
+    @State private var pending: LibraryArchive?
+    @State private var message = ""
     private let limit = 8 * 1024 * 1024
+
     var body: some View {
-        Form {
-            Section("WebDAV") {
-                TextField("HTTPS 目录地址", text: $address).textInputAutocapitalization(.never).autocorrectionDisabled()
-                TextField("账号", text: $login).textInputAutocapitalization(.never).autocorrectionDisabled()
-                SecureField("应用密码", text: $password)
-                ForEach(["下载合并","上传备份"],id:\.self) { name in
-                    Button(name) { action = name; confirm = true }
+        List {
+            Section {
+                if let exportURL {
+                    ShareLink(item: exportURL) {
+                        Label("导出备份", systemImage: "square.and.arrow.up")
+                    }
+                } else {
+                    Label("导出备份", systemImage: "square.and.arrow.up")
+                        .foregroundStyle(.secondary)
                 }
-            }
-            Section("本地文件") {
-                Button("导出 JSON") {
-                    do { file = BackupFile(data: try snapshot()); exporting = true }
-                    catch { message = "无法生成备份" }
+                Button {
+                    importing = true
+                } label: {
+                    Label("导入备份", systemImage: "square.and.arrow.down")
                 }
-                Button("导入 JSON") { action = "导入 JSON"; confirm = true }
+            } footer: {
+                Text("备份包含书架、收听进度、已听章节、书签、收听统计、头像签名与设置偏好，不包含已下载的音频文件。导入时保留较新的进度并合并书架与统计，重复导入不会翻倍。")
             }
-            if busy { ProgressView() }
-            if !message.isEmpty { Text(message) }
-            Text("手动同步收藏、历史、已听章节、书签、分组、置顶和倍速。备份为明文，不包含账号、密码或本地导入的书籍。仅使用可信服务器。").font(.footnote)
-        }
-        .disabled(busy)
-        .navigationTitle("备份与同步")
-        .confirmationDialog(action, isPresented: $confirm, titleVisibility: .visible) {
-            Button("继续") {
-                if action == "导入 JSON" { importing = true }
-                else { Task { await connect(upload: action == "上传备份") } }
+            if !message.isEmpty {
+                Section { Text(message).font(.subheadline).foregroundStyle(.secondary) }
             }
-        } message: { Text(action == "上传备份" ? "将覆盖远端 tingshu-v1.json，建议先下载合并。" : "保留较新的进度，合并收藏与书签，分组和倍速采用备份值。") }
-        .fileExporter(isPresented: $exporting, document: file, contentType: .json, defaultFilename: "tingshu-v1") { result in
-            if case .failure = result { message = "未能导出文件" }
         }
+        .contentMargins(.bottom, 96, for: .scrollContent)
+        .navigationTitle("数据备份")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { prepareExport() }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
             do {
                 let url = try result.get()
@@ -181,49 +286,49 @@ struct LibraryTransfer: View {
                 let handle = try FileHandle(forReadingFrom: url)
                 defer { try? handle.close() }
                 let bytes = try handle.read(upToCount: limit + 1) ?? Data()
-                try merge(bytes)
-                message = "已合并"
-            } catch { message = "请检查文件格式及大小（最多 8 MB）" }
-        }
-    }
-    @MainActor private func snapshot() throws -> Data {
-        let bytes = try JSONEncoder().encode(LibraryArchive.snapshot(context))
-        guard bytes.count <= limit else { throw CocoaError(.fileReadTooLarge) }
-        return bytes
-    }
-    @MainActor private func merge(_ data: Data) throws {
-        guard data.count <= limit else { throw CocoaError(.fileReadTooLarge) }
-        try JSONDecoder().decode(LibraryArchive.self, from: data).merge(context)
-    }
-    @MainActor private func connect(upload: Bool) async {
-        guard let url = URL(string: address), url.scheme?.lowercased() == "https", url.host != nil, url.user == nil, url.password == nil, url.query == nil, url.fragment == nil else {
-            message = "请输入 HTTPS 目录地址"; return
-        }
-        busy = true
-        defer { busy = false }
-        do {
-            var request = URLRequest(url: url.appendingPathComponent("tingshu-v1.json"), timeoutInterval: 30)
-            request.httpMethod = upload ? "PUT" : "GET"
-            if !login.isEmpty { request.setValue("Basic " + Data("\(login):\(password)".utf8).base64EncodedString(), forHTTPHeaderField: "Authorization") }
-            if upload {
-                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                request.httpBody = try snapshot()
+                guard bytes.count <= limit else { throw CocoaError(.fileReadTooLarge) }
+                let archive = try JSONDecoder().decode(LibraryArchive.self, from: bytes)
+                try archive.validate()
+                pending = archive
+            } catch {
+                message = "备份文件无法读取或格式不正确，现有数据未改动。"
             }
-            let session = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
-            defer { session.invalidateAndCancel() }
-            let (stream,response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                message = "请检查服务器地址和应用密码"; return
-            }
-            if !upload {
-                var data = Data()
-                for try await byte in stream {
-                    guard data.count < limit else { throw CocoaError(.fileReadTooLarge) }
-                    data.append(byte)
+        }
+        .alert("导入备份？", isPresented: Binding(
+            get: { pending != nil },
+            set: { if !$0 { pending = nil } }
+        )) {
+            Button("取消", role: .cancel) { pending = nil }
+            Button("导入") {
+                guard let archive = pending else { return }
+                pending = nil
+                do {
+                    try archive.merge(context)
+                    message = "导入完成，书架、进度与统计已合并。"
+                    prepareExport()
+                } catch {
+                    message = "导入失败，现有数据未改动。"
                 }
-                try merge(data)
             }
-            message = upload ? "上传成功" : "已合并"
-        } catch { message = "操作未完成，请检查连接、文件格式及大小（最多 8 MB）" }
+        } message: {
+            if let archive = pending {
+                Text("备份含 \(archive.favorites.count) 本书架书籍、\(archive.histories.count) 条收听进度。导入将与现有数据合并（进度保留较新、统计取较大值），头像签名与设置偏好以备份为准。")
+            }
+        }
+    }
+
+    private func prepareExport() {
+        do {
+            let data = try JSONEncoder().encode(LibraryArchive.snapshot(context))
+            guard data.count <= limit else { exportURL = nil; return }
+            let fmt = DateFormatter(); fmt.dateFormat = "yyyyMMdd"
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("橘听备份-\(fmt.string(from: Date())).json")
+            try data.write(to: url, options: .atomic)
+            exportURL = url
+        } catch {
+            exportURL = nil
+            message = "备份生成失败，请稍后重试。"
+        }
     }
 }

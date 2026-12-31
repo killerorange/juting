@@ -11,7 +11,7 @@ import UIKit
 struct ContentView: View {
     @State private var selectedTab = 0
     @State private var showPlayer = false
-    /// 选择模式（章节多选 / 我的下载多选）期间隐藏迷你播放条，
+    /// 选择模式（章节多选 / 下载多选）期间隐藏迷你播放条，
     /// 避免与底部操作条叠层挡行；退出选择模式由子页面恢复。
     @State private var miniPlayerHiddenForSelection = false
     @Environment(\.appContainer) private var container

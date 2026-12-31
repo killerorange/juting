@@ -30,7 +30,7 @@ struct ShelfScreen: View {
         let key = book.toAlbum().listeningKey
         let count = settings.integer(forKey: "new_" + key)
         return Button { openedBook = book.toAlbum() } label: {
-            FavoriteItem(favorite: book, history: history, grid: grid, newCount: count)
+            FavoriteItem(favorite: book, caption: progressCaption(book, history: history), grid: grid, newCount: count)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -94,6 +94,9 @@ struct ShelfScreen: View {
             } message: { Text("仅移除收藏，收听记录保留。") }
             .alert("书架保存失败，请重试", isPresented: $saveError) { Button("知道了") {} }
             .alert("暂时无法播放，请稍后重试", isPresented: $playFailed) { Button("知道了") {} }
+            .onAppear {
+                if let container { container.shelfUpdates.refreshIfStale(container: container) }
+            }
             .onDisappear { playRequest = UUID() }
         }
     }
@@ -129,6 +132,19 @@ struct ShelfScreen: View {
                 }
             }
         }
+    }
+
+    /// 书架副标题：当前听到第几章 + 已听完几章。只显示已听完数时，
+    /// 手动跳章后数字不动，看起来像进度没更新（用户实测听到第 4 集仍显示 1 章）。
+    /// 历史在切章装载时即落库（recordHistory force），@Query 刷新后此处重算。
+    private func progressCaption(_ book: FavoriteModel, history: HistoryModel?) -> String {
+        guard let history else { return "未开始" }
+        let key = book.toAlbum().listeningKey
+        let count = ListeningLibrary.shared.completed(key).count
+        guard count > 0 else { return history.chapterProgressText }
+        let total = max(book.chapterCount ?? 0, UserDefaults.standard.integer(forKey: "total_" + key))
+        let finished = total >= count ? "已听完 \(count)/\(total) 章" : "已听完 \(count) 章"
+        return "第\(history.chapterIdx)章 · \(finished)"
     }
 
     /// 长按菜单「继续收听 / 播放」：有历史按历史章与位置续播（与听书历史同口径，
@@ -223,17 +239,11 @@ struct ShelfManagementScreen: View {
     }
 }
 
-private func completedText(_ favorite: FavoriteModel) -> String? {
-    let key = favorite.toAlbum().listeningKey
-    let total = max(favorite.chapterCount ?? 0, UserDefaults.standard.integer(forKey: "total_" + key))
-    let count = ListeningLibrary.shared.completed(key).count
-    guard count > 0 else { return nil }
-    return total >= count ? "已听完 \(count)/\(total) 章" : "已听完 \(count) 章"
-}
-
 private struct FavoriteItem: View {
     let favorite: FavoriteModel
-    let history: HistoryModel?
+    /// 副标题以值传入：history 是引用类型，切章只改其字段、身份不变，
+    /// 若把 history 本身当输入 SwiftUI 可能判定视图未变而跳过重绘，副标题停在旧章。
+    let caption: String
     let grid: Bool
     let newCount: Int
 
@@ -244,21 +254,28 @@ private struct FavoriteItem: View {
                     .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
                 .overlay(alignment: .topTrailing) {
                     if newCount > 0 {
-                        Text("新增 \(newCount) 集").font(.caption2.bold()).foregroundStyle(.white)
-                            .padding(5).background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 6))
+                        Text("更新 \(newCount) 章").font(.caption2.bold())
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 6).padding(.vertical, 3)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
                             .padding(4)
                     }
                 }
                 Text(favorite.title).lineLimit(2).font(.subheadline.weight(.semibold))
-                Text(progressCaption).lineLimit(1).font(.caption).foregroundStyle(.secondary)
+                Text(caption).lineLimit(1).font(.caption).foregroundStyle(.secondary)
             }
         } else {
             HStack(spacing: 14) {
                 CoverImage(url: favorite.coverUrl, size: 64, source: favorite.src)
                 VStack(alignment: .leading, spacing: 6) {
                     Text(favorite.title).lineLimit(2).font(.body.weight(.semibold))
-                    Text(progressCaption).lineLimit(1).font(.subheadline).foregroundStyle(.secondary)
-                    if newCount > 0 { Text("新增 \(newCount) 集").font(.caption).foregroundStyle(Color.accentColor) }
+                    Text(caption).lineLimit(1).font(.subheadline).foregroundStyle(.secondary)
+                    if newCount > 0 {
+                        Text("更新 \(newCount) 章").font(.caption2.bold())
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 6).padding(.vertical, 3)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    }
                 }
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
@@ -266,8 +283,4 @@ private struct FavoriteItem: View {
         }
     }
 
-    private var progressCaption: String {
-        guard let history else { return "未开始" }
-        return completedText(favorite) ?? history.chapterProgressText
-    }
 }

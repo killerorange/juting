@@ -1,6 +1,19 @@
 import Foundation
 import Observation
 
+/// 自动下载后续章设置（设置页开关 + 数量，默认关、默认 5 章）。
+enum AutoDownloadSettings {
+    static let enabledKey = "auto_download_next"
+    static let countKey = "auto_download_count"
+    static let allowedCounts = [5, 10, 20]
+
+    static var isEnabled: Bool { UserDefaults.standard.bool(forKey: enabledKey) }
+    static var count: Int {
+        let stored = UserDefaults.standard.integer(forKey: countKey)
+        return allowedCounts.contains(stored) ? stored : 5
+    }
+}
+
 /// 橘听章节下载：文件存 App Documents/<书名>/第001集 标题.<ext>，
 /// 开启文件共享后在「文件」App 里可见可播。顺序队列逐章下载，
 /// 直链走 PlaybackRepository 同一链路，TLS 仍走域名白名单 delegate。
@@ -242,7 +255,7 @@ final class ChapterDownloadManager {
         guard activeId == id, activeToken == token,
               let i = records.firstIndex(where: { $0.id == id }) else { return }
         // 节流：didWriteData 回调很密，records 每次变更都会牵连详情页章节表与
-        // 我的下载整页重绘；进度变化不足 2% 不写（完成态由 finish 置 1）。
+        // 下载整页重绘；进度变化不足 2% 不写（完成态由 finish 置 1）。
         guard fraction >= 1 || abs(fraction - records[i].progress) >= 0.02 else { return }
         records[i].progress = fraction
     }

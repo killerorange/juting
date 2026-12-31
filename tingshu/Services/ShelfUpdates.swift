@@ -5,11 +5,39 @@ import SwiftData
 @MainActor
 final class ShelfUpdates {
     private var started = false
+    private var lastCheckAt: Date? {
+        get {
+            let ts = UserDefaults.standard.double(forKey: "shelf_updates_last_check")
+            return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
+        }
+        set {
+            UserDefaults.standard.set(newValue?.timeIntervalSince1970 ?? 0,
+                                      forKey: "shelf_updates_last_check")
+        }
+    }
     static let maxNewChapters = 5
+    /// 追更检查节流：启动查一次，之后进书架至少间隔 6 小时才再查。
+    static let minCheckInterval: TimeInterval = 6 * 3600
 
     func startIfNeeded(container: AppContainer) {
         guard !started else { return }
         started = true
+        // 节流时间戳持久化：6 小时内重启也不重复查。
+        if let lastCheckAt,
+           Date().timeIntervalSince(lastCheckAt) < Self.minCheckInterval { return }
+        run(container: container)
+    }
+
+    /// 进书架时调用：距上次检查不足 6 小时直接跳过，不频繁请求。
+    func refreshIfStale(container: AppContainer) {
+        if let lastCheckAt,
+           Date().timeIntervalSince(lastCheckAt) < Self.minCheckInterval { return }
+        started = true
+        run(container: container)
+    }
+
+    private func run(container: AppContainer) {
+        lastCheckAt = Date()
         Task(priority: .utility) {
             let context = container.modelContainer.mainContext
             guard let favorites = try? context.fetch(FetchDescriptor<FavoriteModel>()) else { return }

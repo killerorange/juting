@@ -655,7 +655,7 @@ struct DiscoverScreen: View {
         VStack(spacing: 0) {
             categoryBar
 
-            if let error = viewModel.loadError {
+            if let error = viewModel.loadError, viewModel.albums.isEmpty {
                 VStack(spacing: 12) {
                     Spacer()
                     Text(error).foregroundStyle(.secondary)
@@ -664,6 +664,30 @@ struct DiscoverScreen: View {
                 }
                 // build 45 · 反馈 4：b43 的加载错误占位区收焦挂载已删除——
                 // 全局 window 级 recognizer 兜底（sim 删除后「重试」Button 照常）。
+            } else if viewModel.albums.isEmpty
+                        && (viewModel.isLoading || !viewModel.hasLoadedOnce) {
+                // 首屏骨架：数据/缓存还没到时先占位网格，
+                // 点进发现立刻有版式，不卡白屏等网络。
+                ScrollView {
+                    BookGrid {
+                        ForEach(0..<12, id: \.self) { _ in
+                            VStack(alignment: .leading, spacing: 5) {
+                                Color(.systemGray5)
+                                    .aspectRatio(1, contentMode: .fit)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                RoundedRectangle(cornerRadius: 4)
+                                    .fill(Color(.systemGray5))
+                                    .frame(height: 14)
+                                RoundedRectangle(cornerRadius: 4)
+                                    .fill(Color(.systemGray6))
+                                    .frame(width: 64, height: 11)
+                            }
+                        }
+                    }
+                    .padding(.horizontal)
+                    .padding(.bottom, 96)
+                }
+                .scrollDisabled(true)
             } else {
                 ScrollView {
                     BookGrid {

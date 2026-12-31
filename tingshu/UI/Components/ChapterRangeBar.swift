@@ -27,16 +27,12 @@ enum ChapterRanges {
 struct ChapterRangeBar: View {
     let total: Int
     let selected: Int
-    var reversed = false
     let select: (Int) -> Void
 
     // 与外层章节列表的整数滚动标识隔离，避免定位到分段按钮。
     private struct RangeID: Hashable { let group: Int }
 
-    private var groups: [Int] {
-        let values = 0..<ChapterRanges.count(total)
-        return reversed ? Array(values.reversed()) : Array(values)
-    }
+    private var groups: [Int] { Array(0..<ChapterRanges.count(total)) }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -67,9 +63,6 @@ struct ChapterRangeBar: View {
             .fixedSize(horizontal: false, vertical: true)
             .onChange(of: selected, initial: true) { _, group in
                 proxy.scrollTo(RangeID(group: group), anchor: .center)
-            }
-            .onChange(of: reversed) { _, _ in
-                proxy.scrollTo(RangeID(group: selected), anchor: .center)
             }
         }
     }

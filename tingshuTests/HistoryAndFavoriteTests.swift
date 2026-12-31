@@ -323,6 +323,98 @@ final class HistoryAndFavoriteTests: XCTestCase {
         }
     }
 
+    /// 已听标记变更必须 bump revision：书架/目录靠它刷新已听数，
+    /// 此前 finish/setFinished 不发信号，自然播完后书架数字停在旧值。
+    func testFinishedMarkBumpsRevision() throws {
+        let suite = "test-finished-revision-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let library = ListeningLibrary(defaults: defaults)
+        let start = library.revision
+        library.finish(1, in: "tingyou:42")
+        XCTAssertEqual(library.revision, start + 1)
+        library.finish(1, in: "tingyou:42") // 重复标记无变更，不重复发信号
+        XCTAssertEqual(library.revision, start + 1)
+        library.setFinished([2, 3], key: "tingyou:42", value: true)
+        XCTAssertEqual(library.revision, start + 2)
+        XCTAssertEqual(library.completed("tingyou:42").count, 3)
+        library.setFinished([3], key: "tingyou:42", value: false)
+        XCTAssertEqual(library.revision, start + 3)
+    }
+
+    /// 跳过也算已听完：详情点更后章批量标记当前章与中间章；向后跳不标记；
+    /// 静默定位本身不标记，静默装载后用户显式点章才标记。
+    @MainActor
+    func testForwardSkipMarksSkippedChaptersFinished() {
+        let chapters = (1...4).map {
+            Chapter(chapterId: Int64($0), index: $0, title: "第\($0)集", durationSec: 120)
+        }
+        let book = makeAlbum(id: 987_654_321, title: "跳章口径书")
+        let key = book.listeningKey
+        ListeningLibrary.shared.clear(key)
+        defer { ListeningLibrary.shared.clear(key) }
+        let pm = PlaybackManager(playbackRepository: nil)
+
+        // 静默定位到第 1 集：只是看一眼，不产生已听标记。
+        pm.prepareQueue(album: book, chapters: chapters,
+                        start: .arrayPosition(0), silentWrite: true)
+        XCTAssertTrue(ListeningLibrary.shared.completed(key).isEmpty)
+
+        // 详情点第 4 集：1–3 集一并记已听完，目标章不记。
+        pm.playQueue(album: book, chapters: chapters, startArrayPosition: 3,
+                     markingSkippedChapters: true)
+        XCTAssertEqual(pm.currentChapterIdx, 3)
+        XCTAssertEqual(ListeningLibrary.shared.completed(key), [1, 2, 3])
+        XCTAssertEqual(ListeningLibrary.shared.finishedCount(for: key), 3,
+                       "统计已听集数与书架 / 目录同源，应同步为 3")
+
+        // 向后跳回第 1 集：不新增、不撤销标记。
+        pm.playChapter(at: 0)
+        XCTAssertEqual(ListeningLibrary.shared.completed(key), [1, 2, 3])
+        pm.pause()
+    }
+
+    /// 手动下一章记当前章；播放页选更后章记当前章与中间章，
+    /// 不把当前章之前的章节一并标记。
+    @MainActor
+    func testNextChapterAndPlayerJumpMarkFinished() {
+        let chapters = (1...4).map {
+            Chapter(chapterId: Int64($0), index: $0, title: "第\($0)集", durationSec: 120)
+        }
+        let book = makeAlbum(id: 987_654_322, title: "下一章口径书")
+        let key = book.listeningKey
+        ListeningLibrary.shared.clear(key)
+        defer { ListeningLibrary.shared.clear(key) }
+        let pm = PlaybackManager(playbackRepository: nil)
+
+        pm.prepareQueue(album: book, chapters: chapters, start: .arrayPosition(1))
+        pm.nextChapter() // 第 2 集跳到第 3 集，只记第 2 集
+        XCTAssertEqual(pm.currentChapterIdx, 2)
+        XCTAssertEqual(ListeningLibrary.shared.completed(key), [2])
+
+        pm.previousChapter() // 向后不标记
+        XCTAssertEqual(ListeningLibrary.shared.completed(key), [2])
+
+        pm.playChapter(at: 3) // 第 2 集向前跳到第 4 集，记 2、3 集
+        XCTAssertEqual(ListeningLibrary.shared.completed(key), [2, 3])
+        pm.pause()
+    }
+
+    /// 倍速只提供 0.75–2.0；旧存值超范围钳制到区间端点，
+    /// 缺失 / 无效值回落 1.0，每书旧值不被全局值覆盖。
+    func testSpeedPresetsAndClamping() {
+        XCTAssertEqual(PlaybackManager.speedPresets, [0.75, 1.0, 1.25, 1.5, 1.75, 2.0])
+        XCTAssertEqual(PlaybackManager.clampedSpeed(0.5), 0.75)
+        XCTAssertEqual(PlaybackManager.clampedSpeed(2.5), 2.0)
+        XCTAssertEqual(PlaybackManager.clampedSpeed(4.0), 2.0)
+        XCTAssertEqual(PlaybackManager.clampedSpeed(1.25), 1.25)
+        XCTAssertEqual(PlaybackManager.clampedSpeed(0), 1.0)
+        XCTAssertEqual(PlaybackManager.clampedSpeed(.nan), 1.0)
+        XCTAssertEqual(PlaybackManager.storedSpeed(perBook: 0.5, global: 1.5), 0.75)
+        XCTAssertEqual(PlaybackManager.storedSpeed(perBook: 0, global: 3.0), 2.0)
+        XCTAssertEqual(PlaybackManager.storedSpeed(perBook: 0, global: 0), 1.0)
+    }
+
     private func makeAlbum(id: Int64, title: String) -> Album {
         Album(albumId: id, title: title, author: nil, teller: nil, coverUrl: nil,
               intro: nil, category: nil, categoryId: nil, type: nil, typeId: nil,

@@ -1,18 +1,31 @@
 import SwiftUI
 
-/// 橘听「我的下载」：按书分组，进度 / 失败重试 / 左滑删除，
+/// 橘听「下载」：第一层按书分类列表，一行一本书（封面 + 书名 +
+/// 已下载章数/大小，不直接显示下载章节），点进该书看已下载章节列表
+/// （进度 / 失败重试 / 左滑删除 / 选择批量删除），
 /// 点已下载章节离线播放（队列 = 本书已下载章节）。
 struct DownloadsScreen: View {
-    @Environment(\.appContainer) private var container
-    @Environment(\.openPlayer) private var openPlayer
-    @Environment(\.setMiniPlayerHidden) private var setMiniPlayerHidden
-    @State private var isSelecting = false
-    @State private var selectedIds: Set<String> = []
-    @State private var showDeleteConfirm = false
+    @State private var bookToDelete: BookGroup?
 
     private var manager: ChapterDownloadManager { .shared }
 
-    private var groups: [(id: String, album: Album, records: [ChapterDownloadManager.Record])] {
+    /// 一本书的下载汇总（第一层列表一行）。
+    struct BookGroup: Identifiable {
+        let id: String            // source|albumId
+        let album: Album
+        let records: [ChapterDownloadManager.Record]
+
+        var doneCount: Int { records.filter { $0.state == .done }.count }
+        var activeCount: Int {
+            records.filter { $0.state == .downloading || $0.state == .pending }.count
+        }
+        var failedCount: Int { records.filter { $0.state == .failed }.count }
+        var totalSize: Int64 {
+            records.filter { $0.state == .done }.reduce(0) { $0 + $1.fileSize }
+        }
+    }
+
+    private var groups: [BookGroup] {
         var order: [String] = []
         var byKey: [String: [ChapterDownloadManager.Record]] = [:]
         for r in manager.records {
@@ -22,7 +35,8 @@ struct DownloadsScreen: View {
         }
         return order.compactMap { key in
             guard let records = byKey[key], let album = records.first?.album else { return nil }
-            return (key, album, records.sorted { $0.position < $1.position })
+            return BookGroup(id: key, album: album,
+                             records: records.sorted { $0.position < $1.position })
         }
     }
 
@@ -39,38 +53,140 @@ struct DownloadsScreen: View {
                 ContentUnavailableView(
                     "暂无下载",
                     systemImage: "arrow.down.circle",
-                    description: Text("在书籍详情页点章节右侧的下载图标，下载后可离线收听，也能在「文件」App 里查看。"))
+                    description: Text("在书籍详情页下载章节后，可在这里离线收听。"))
             }
-            if !manager.records.isEmpty {
-                Section {
-                    Text("已下载的文件在「文件」App → 浏览 → 我的 iPhone → 橘听 → 书名文件夹里。下载中和排队中的章节完成前不会出现，下载时请保持橘听在前台。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            ForEach(groups) { group in
+                NavigationLink {
+                    BookDownloadsScreen(groupId: group.id, album: group.album)
+                } label: {
+                    bookRow(group)
                 }
-            }
-            ForEach(groups, id: \.id) { group in
-                Section(group.album.title) {
-                    ForEach(group.records) { record in
-                        row(record)
-                            .swipeActions {
-                                if !isSelecting {
-                                    Button("删除", role: .destructive) {
-                                        manager.delete(id: record.id)
-                                    }
-                                }
-                            }
+                .swipeActions {
+                    Button("删除", role: .destructive) {
+                        bookToDelete = group
                     }
                 }
+                .contextMenu {
+                    Button("删除整本下载", role: .destructive) {
+                        bookToDelete = group
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        // 底部留白避开迷你播放条。
+        .contentMargins(.bottom, 96, for: .scrollContent)
+        .navigationTitle("下载")
+        .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog(
+            "删除《\(bookToDelete?.album.title ?? "")》的全部下载？",
+            isPresented: Binding(
+                get: { bookToDelete != nil },
+                set: { if !$0 { bookToDelete = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("删除", role: .destructive) {
+                if let group = bookToDelete {
+                    manager.delete(ids: Set(group.records.map(\.id)))
+                }
+                bookToDelete = nil
+            }
+            Button("取消", role: .cancel) { bookToDelete = nil }
+        } message: {
+            Text("该书 \(bookToDelete?.records.count ?? 0) 章的下载文件会一并删除，删除后无法恢复。正在下载的章节会取消下载。")
+        }
+    }
+
+    private func bookRow(_ group: BookGroup) -> some View {
+        HStack(spacing: 12) {
+            SquareCover(url: group.album.coverUrl, source: group.album.source)
+                .frame(width: 56, height: 56)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(group.album.title)
+                    .font(.subheadline)
+                    .lineLimit(1)
+                Text(bookStatusText(group))
+                    .font(.caption)
+                    .foregroundStyle(group.failedCount > 0 && group.activeCount == 0
+                                     ? .red : .secondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func bookStatusText(_ group: BookGroup) -> String {
+        var parts = ["已下载 \(group.doneCount) 章"]
+        if group.totalSize > 0 {
+            parts.append(ByteCountFormatter.string(
+                fromByteCount: group.totalSize, countStyle: .file))
+        }
+        if group.activeCount > 0 {
+            parts.append("\(group.activeCount) 章下载中")
+        } else if group.failedCount > 0 {
+            parts.append("\(group.failedCount) 章失败")
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// 某本书的下载章节列表：进度 / 失败重试 / 左滑删除 / 选择批量删除，
+/// 点已下载章节离线播放。
+private struct BookDownloadsScreen: View {
+    let groupId: String
+    let album: Album
+
+    @Environment(\.appContainer) private var container
+    @Environment(\.openPlayer) private var openPlayer
+    @Environment(\.setMiniPlayerHidden) private var setMiniPlayerHidden
+    @State private var isSelecting = false
+    @State private var selectedIds: Set<String> = []
+    @State private var showDeleteConfirm = false
+
+    private var manager: ChapterDownloadManager { .shared }
+
+    /// 实时从 manager 取本书记录（下载进度/删除后自动刷新；
+    /// 整本删完时为空列表，返回上一层即消失）。
+    private var records: [ChapterDownloadManager.Record] {
+        manager.records
+            .filter { "\($0.album.source)|\($0.album.albumId)" == groupId }
+            .sorted { $0.position < $1.position }
+    }
+
+    var body: some View {
+        List {
+            if let operationError = manager.operationError {
+                Section {
+                    Label(operationError, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+            if records.isEmpty {
+                ContentUnavailableView(
+                    "暂无下载",
+                    systemImage: "arrow.down.circle",
+                    description: Text("这本书的下载已全部删除。"))
+            }
+            ForEach(records) { record in
+                row(record)
+                    .swipeActions {
+                        if !isSelecting {
+                            Button("删除", role: .destructive) {
+                                manager.delete(id: record.id)
+                            }
+                        }
+                    }
             }
         }
         .listStyle(.insetGrouped)
         // 非选择模式留白避开迷你播放条；选择模式迷你条隐藏，
         // safeAreaInset 操作条自动让高，只补呼吸间距。
         .contentMargins(.bottom, isSelecting ? 12 : 96, for: .scrollContent)
-        .navigationTitle("我的下载")
+        .navigationTitle(album.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if !manager.records.isEmpty {
+            if !records.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(isSelecting ? "取消" : "选择") {
                         withAnimation {
@@ -112,11 +228,11 @@ struct DownloadsScreen: View {
 
     private var selectionBar: some View {
         HStack(spacing: 16) {
-            Button(selectedIds.count == manager.records.count ? "取消全选" : "全选") {
-                if selectedIds.count == manager.records.count {
+            Button(selectedIds.count == records.count ? "取消全选" : "全选") {
+                if selectedIds.count == records.count {
                     selectedIds.removeAll()
                 } else {
-                    selectedIds = Set(manager.records.map(\.id))
+                    selectedIds = Set(records.map(\.id))
                 }
             }
             .foregroundStyle(Color.accentColor)
@@ -224,10 +340,8 @@ struct DownloadsScreen: View {
     }
 
     private func playOffline(_ record: ChapterDownloadManager.Record) {
-        let downloaded = manager.records
-            .filter { $0.album.source == record.album.source
-                && $0.album.albumId == record.album.albumId && $0.state == .done }
-            .sorted { $0.position < $1.position }
+        let downloaded = records
+            .filter { $0.state == .done }
         let chapters = downloaded.map(\.chapter)
         guard let pos = downloaded.firstIndex(where: { $0.id == record.id }) else { return }
         container?.playbackManager.playQueue(

@@ -25,6 +25,8 @@ struct MineScreen: View {
     @State private var showAvatarPicker = false
     @State private var avatarPickerItem: PhotosPickerItem?
     @State private var showAvatarError = false
+    @AppStorage(AutoDownloadSettings.enabledKey) private var autoDownloadNext = false
+    @AppStorage(AutoDownloadSettings.countKey) private var autoDownloadCount = 5
     @Query private var favorites: [FavoriteModel]
     @AppStorage("cacheLastFreedBytes") private var cacheLastFreedBytes: Int = 0
 
@@ -144,21 +146,6 @@ struct MineScreen: View {
                 }
 
                 Section("常用") {
-                    NavigationLink {
-                        HistoryScreen()
-                    } label: {
-                        settingsLabel("听书历史", systemImage: "clock.arrow.circlepath")
-                    }.accessibilityIdentifier("mine_history")
-                    NavigationLink {
-                        DownloadsScreen()
-                    } label: {
-                        settingsLabel("我的下载", systemImage: "arrow.down.circle")
-                    }.accessibilityIdentifier("mine_downloads")
-                    NavigationLink {
-                        ShelfManagementScreen()
-                    } label: {
-                        settingsLabel("书架管理", systemImage: "books.vertical")
-                    }.accessibilityIdentifier("mine_shelf_management")
                     // 橘听：外观照橘读——点行直接弹液态玻璃菜单（iOS 26 原生 Menu），
                     // 不跳子页面；选中带对勾并立即保存，翻色等菜单收起后平滑应用，
                     // 避免菜单动画中全树翻色卡顿（见 ThemeStore.appliedThemeMode）。
@@ -184,6 +171,21 @@ struct MineScreen: View {
                     // Menu 单独压回 secondary tint（行图标显式 accent 蓝、标题主色不受影响）。
                     .tint(.secondary)
                     .accessibilityIdentifier("mine_theme")
+                    NavigationLink {
+                        DownloadsScreen()
+                    } label: {
+                        settingsLabel("下载", systemImage: "arrow.down.circle")
+                    }.accessibilityIdentifier("mine_downloads")
+                    NavigationLink {
+                        HistoryScreen()
+                    } label: {
+                        settingsLabel("听书历史", systemImage: "clock.arrow.circlepath")
+                    }.accessibilityIdentifier("mine_history")
+                    NavigationLink {
+                        ShelfManagementScreen()
+                    } label: {
+                        settingsLabel("书架管理", systemImage: "books.vertical")
+                    }.accessibilityIdentifier("mine_shelf_management")
                     Button {
                         showClearCacheConfirm = true
                     } label: {
@@ -206,6 +208,39 @@ struct MineScreen: View {
                     }
                     .tint(.secondary) // 同外观行：右侧值保持浅灰，不被根视图蓝 tint 染蓝
                     .buttonStyle(.pressable)
+                }
+
+                Section("下载与数据") {
+                    Toggle(isOn: $autoDownloadNext) {
+                        settingsLabel("自动下载后续章", systemImage: "arrow.down.circle.dotted")
+                    }
+                    .accessibilityIdentifier("mine_auto_download")
+                    Menu {
+                        Picker("自动下载章数", selection: $autoDownloadCount) {
+                            ForEach(AutoDownloadSettings.allowedCounts, id: \.self) { count in
+                                Text("\(count) 章").tag(count)
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            settingsLabel("自动下载章数", systemImage: "list.number")
+                            Spacer()
+                            Text("\(autoDownloadCount) 章")
+                                .foregroundStyle(.secondary)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .tint(.secondary)
+                    .disabled(!autoDownloadNext)
+                    .accessibilityIdentifier("mine_auto_download_count")
+                    NavigationLink {
+                        DataBackupScreen()
+                    } label: {
+                        settingsLabel("数据备份", systemImage: "externaldrive")
+                    }.accessibilityIdentifier("mine_data_backup")
                 }
 
                 Section("关于") {

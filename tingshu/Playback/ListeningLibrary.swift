@@ -26,9 +26,12 @@ extension Album {
         queue.append(album)
     }
     func setFinished(_ ids: [Int64], key: String, value: Bool) {
+        let before = heard[key] ?? []
         if value { heard[key, default: []].formUnion(ids) }
         else { heard[key, default: []].subtract(ids) }
+        guard (heard[key] ?? []) != before else { return }
         defaults.set(try? JSONEncoder().encode(heard), forKey: "finished_chapters")
+        revision += 1 // 书架/目录靠 revision 刷新已听数，标记变更必须发信号
     }
     static func resume(_ position: Int64, since: Int64, now: Int64 = Int64(Date().timeIntervalSince1970 * 1000), defaults: UserDefaults = .standard) -> Int64 {
         guard (defaults.object(forKey: "auto_rewind") as? Bool) != false, since > 0, now >= since else { return position }
@@ -61,11 +64,13 @@ extension Album {
     func finish(_ chapter: Int64, in key: String) {
         guard heard[key, default: []].insert(chapter).inserted else { return }
         defaults.set(try? JSONEncoder().encode(heard), forKey: "finished_chapters")
+        revision += 1 // 同 setFinished：自然播完后书架/目录即时更新，不等重启
     }
 
     func clear(_ key: String) {
-        heard.removeValue(forKey: key)
+        guard heard.removeValue(forKey: key) != nil else { return }
         defaults.set(try? JSONEncoder().encode(heard), forKey: "finished_chapters")
+        revision += 1
     }
 
     /// 只用于当前进程，区分清空前的播放回调与之后的新收听。
@@ -73,8 +78,11 @@ extension Album {
 
     func clearHistory(keeping shelf: Set<String>) {
         historyClearedAt = .now
-        heard = heard.filter { shelf.contains($0.key) }
+        let kept = heard.filter { shelf.contains($0.key) }
+        guard kept != heard else { return }
+        heard = kept
         defaults.set(try? JSONEncoder().encode(heard), forKey: "finished_chapters")
+        revision += 1
     }
 
     func toggle(_ mark: ListeningMark, in key: String) {

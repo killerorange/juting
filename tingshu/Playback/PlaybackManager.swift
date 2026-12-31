@@ -891,16 +891,37 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
     /// `currentPositionMs` 在抑制态下没有意义，不能当「历史位置」用。
     private(set) var launchStartPosMs: Int64 = 0
     var durationMs: Int64 = 0
+
+    /// 橘听倍速口径：只提供 0.75–2.0，步进 0.25。菜单档位与存值钳制共用
+    /// 这一处定义，避免播放页 / 旧 SpeedSheet / 备份导入各写一份漂移。
+    static let speedPresets: [Float] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+    static let speedRange: ClosedRange<Float> = 0.75...2.0
+
+    /// 已存倍速钳制到区间：0.5 → 0.75，2.5/3/4 → 2.0。
+    /// 缺失（0）/ 非正 / NaN / 无穷不是有效偏好，回落 1.0。
+    static func clampedSpeed(_ value: Float) -> Float {
+        guard value.isFinite, value > 0 else { return 1.0 }
+        return min(max(value, speedRange.lowerBound), speedRange.upperBound)
+    }
+
+    /// 每书倍速优先、全局倍速兜底；两者都先钳制。存值 0 视为未设置，
+    /// 继续看下一级；存了 0.5 这类超范围旧值则钳到 0.75，不被全局值覆盖。
+    static func storedSpeed(perBook: Float, global: Float) -> Float {
+        if perBook.isFinite, perBook > 0 { return clampedSpeed(perBook) }
+        return clampedSpeed(global)
+    }
+
     var speed: Float {
         get { _speed }
         set {
-            _speed = newValue
+            let clamped = Self.clampedSpeed(newValue)
+            _speed = clamped
             // build 27：统一走 applyRate（倍速间歇性失效加固——见 applyRate 注释）
             applyRate()
             if let album = currentAlbum {
-                UserDefaults.standard.set(newValue, forKey: "speed_" + album.listeningKey)
+                UserDefaults.standard.set(clamped, forKey: "speed_" + album.listeningKey)
             } else {
-                UserDefaults.standard.set(newValue, forKey: "playback_speed")
+                UserDefaults.standard.set(clamped, forKey: "playback_speed")
             }
         }
     }
@@ -1061,8 +1082,7 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         self.proxySession = URLSession(configuration: proxyConfig,
                                        delegate: proxyDelegate,
                                        delegateQueue: nil)
-        _speed = UserDefaults.standard.float(forKey: "playback_speed")
-        if _speed < 0.5 || _speed > 4.0 { _speed = 1.0 }
+        _speed = Self.clampedSpeed(UserDefaults.standard.float(forKey: "playback_speed"))
         setupAudioSession()
         setupNowPlaying()
         addPeriodicTimeObserver()
@@ -1271,7 +1291,7 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         currentAlbum = album
         let saved = UserDefaults.standard.float(forKey: "speed_" + album.listeningKey)
         let fallback = UserDefaults.standard.float(forKey: "playback_speed")
-        _speed = (0.5...4.0).contains(saved) ? saved : ((0.5...4.0).contains(fallback) ? fallback : 1)
+        _speed = Self.storedSpeed(perBook: saved, global: fallback)
         currentChapters = chapters
         switch start {
         case .indexValue(let idx):
@@ -1301,8 +1321,22 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
     }
 
     /// 恢复 / 定位链路专用：按数组位置起播（build 54 需求 a/b）。
+    ///
+    /// `markingSkippedChapters` 只供详情页点章这类**用户显式选章**入口打开：
+    /// 当前装载的正是同一本书且目标章更靠后时，当前章与被跳过的中间章一并
+    /// 记已听完（用户口径：跳过也算已听完）。续播 / 历史 / 书架 / 下载等
+    /// 恢复入口保持默认 false，避免把「回到历史位置」误当跳章批量标记；
+    /// 静默定位装载走 prepareQueue，不经此入口，本身不产生标记。
     func playQueue(album: Album, chapters: [Chapter], startArrayPosition pos: Int,
-                   startPosMs: Int64 = 0) {
+                   startPosMs: Int64 = 0, markingSkippedChapters: Bool = false) {
+        if markingSkippedChapters, !playbackBlocked, chapters.indices.contains(pos),
+           currentAlbum?.listeningKey == album.listeningKey,
+           currentChapters.indices.contains(currentChapterIdx),
+           let start = chapters.firstIndex(where: {
+               $0.chapterId == currentChapters[currentChapterIdx].chapterId
+           }) {
+            markSkippedChapters(from: start, to: pos, in: chapters, album: album)
+        }
         prepareQueue(album: album, chapters: chapters,
                      start: .arrayPosition(pos), startPosMs: startPosMs)
         play()
@@ -1390,6 +1424,21 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         }
         currentChapterTitle = ch.title
         currentChapterIdx = currentChapters.firstIndex(where: { $0.chapterId == ch.chapterId }) ?? currentChapterIdx
+        // 自动下载后续章（设置默认关）：真播放装载时排队其后 N 章，
+        // 静默装载/镜像重建不触发；已下载/排队中由下载队列自身去重跳过。
+        if autoPlay, !silentWrite, !keepMirrorChain,
+           AutoDownloadSettings.isEnabled, let album = currentAlbum {
+            let start = currentChapterIdx + 1
+            let end = min(start + AutoDownloadSettings.count, currentChapters.count)
+            if start < end {
+                let items = (start..<end)
+                    .filter { !currentChapters[$0].isPaid }
+                    .map { (chapter: currentChapters[$0], position: $0) }
+                Task { @MainActor in
+                    ChapterDownloadManager.shared.enqueueBatch(album: album, chapters: items)
+                }
+            }
+        }
 
         // build 36 返修（r4 · CI 失败 1+3 进程击杀收口）：nil repository（单测/预览配置，
         // 生产经 AppContainer 恒注入非 nil）下不再构造 AVAsset/AVPlayerItem/
@@ -2242,9 +2291,11 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         // AVPlayer 取消等待：不中断已发起的解析任务（结果幂等，finishLoading 后无效调用安全）
     }
 
-    /// 章节列表页直接跳章（PlayerScreen 的 ChapterListSheet 接线）
+    /// 章节列表页直接跳章（PlayerScreen 的 ChapterListSheet 接线）。
+    /// 向前跳：当前章与被跳过的中间章记已听完；同章重播 / 向后跳不标记。
     func playChapter(at index: Int) {
-        guard index >= 0, index < currentChapters.count else { return }
+        guard !playbackBlocked, index >= 0, index < currentChapters.count else { return }
+        markSkippedChapters(to: index)
         pause()
         currentChapterIdx = index
         loadCurrentChapter(autoPlay: true)
@@ -2369,8 +2420,19 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         isPlaying ? pause() : play()
     }
 
+    /// 用户手动下一章 /「跳过本章」/ 锁屏下一章：跳过也算已听完，
+    /// 无论当前播到章内什么位置都记当前章。末章无处可跳，保持无操作不标记。
     func nextChapter() {
         guard !playbackBlocked else { return }
+        guard currentChapterIdx + 1 < currentChapters.count else { return }
+        markSkippedChapters(to: currentChapterIdx + 1)
+        advanceToNextChapter()
+    }
+
+    /// 自动连播 / 片尾跳过的内部切章：已听标记由调用方先行写入
+    /// （自然播完 / 片尾跳过走 `markCurrentChapterFinished` 的静默闸门），
+    /// 这里只切章，不重复标记、也不绕过静默装载闸门。
+    private func advanceToNextChapter() {
         guard currentChapterIdx + 1 < currentChapters.count else { return }
         pause()
         currentChapterIdx += 1
@@ -2404,21 +2466,52 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         let matches = currentChapters.indices.filter {
             currentChapters[$0].chapterId == mark.chapter && currentChapters[$0].title == mark.title
         }
-        guard matches.count == 1, let n = matches.first else { return }
+        guard !playbackBlocked, matches.count == 1, let n = matches.first else { return }
+        // 书签在更后章节 = 用户显式向前跳，口径同选章跳章；向后 / 同章不标记。
+        markSkippedChapters(to: n)
         pause()
         currentChapterIdx = n
         loadCurrentChapter(startPosMs: mark.position, autoPlay: true)
     }
 
+    /// 用户显式向前跳章时批量记已听完：`[start, target)` 含当前章与中间章，
+    /// 不含目标章。批量走 setFinished，revision 只 bump 一次，书架 / 目录 /
+    /// 资料卡与统计的已听集数同源同步。
+    ///
+    /// 与自动标记的区别：静默装载**本身**不调用本函数（定位只是看一眼）；
+    /// 但静默装载后用户亲手点更后章节 / 下一章，是真实的跳章决定，应当标记，
+    /// 故本函数不看 `historyWriteSuppressed`。自动路径（自然播完 / 片尾跳过）
+    /// 仍走下方带闸门的 `markCurrentChapterFinished`，闸门保护不变。
+    private func markSkippedChapters(from start: Int, to target: Int,
+                                     in chapters: [Chapter], album: Album) {
+        guard target > start, chapters.indices.contains(start),
+              target <= chapters.count else { return }
+        ListeningLibrary.shared.setFinished(
+            chapters[start..<target].map(\.chapterId),
+            key: album.listeningKey, value: true)
+    }
+
+    /// 当前队列内向前跳到 `target` 时标记被跳过的章节；同章 / 向后不标记。
+    private func markSkippedChapters(to target: Int) {
+        guard let album = currentAlbum else { return }
+        markSkippedChapters(from: currentChapterIdx, to: target,
+                            in: currentChapters, album: album)
+    }
+
+    /// 记当前章已听完（静默装载抑制期内不记，与写历史同闸门）。
+    private func markCurrentChapterFinished() {
+        guard !historyWriteSuppressed, let album = currentAlbum,
+              currentChapters.indices.contains(currentChapterIdx) else { return }
+        ListeningLibrary.shared.finish(currentChapters[currentChapterIdx].chapterId, in: album.listeningKey)
+    }
+
     private func onChapterFinished() {
         guard !isStartupTerminated() else { return }
-        if !historyWriteSuppressed, let album = currentAlbum, currentChapters.indices.contains(currentChapterIdx) {
-            ListeningLibrary.shared.finish(currentChapters[currentChapterIdx].chapterId, in: album.listeningKey)
-        }
+        markCurrentChapterFinished()
         if sleepConfig.mode == .endOfChapter {
             sleepConfig.chapters -= 1
             if sleepConfig.chapters > 0 && currentChapterIdx + 1 < currentChapters.count {
-                nextChapter()
+                advanceToNextChapter()
                 return
             }
             pause()
@@ -2430,7 +2523,7 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
                                           currentIdx: currentChapterIdx,
                                           chapterCount: currentChapters.count) {
         case .advance:
-            nextChapter()
+            advanceToNextChapter()
         case .stop:
             // 到尾即停（保持章节不动，用户可手动续播）
             playbackRequested = false
@@ -2463,9 +2556,12 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         guard let album = currentAlbum else { return }
         let outro = skipStore.outro(for: album.source, albumId: album.albumId)
         // build 25：判定抽成纯函数 shouldSkipOutro（供单测）；
-        // 触发切下一章（与自动连播同入口 nextChapter，末章不越界——对齐安卓 seekToNextMediaItem）
+        // 触发切下一章（自动路径走 advanceToNextChapter，末章不越界——对齐安卓 seekToNextMediaItem）
         if Self.shouldSkipOutro(positionMs: currentPositionMs, durationMs: durationMs, outroSec: outro) {
-            nextChapter()
+            // 片尾跳过 = 本章已听完（只跳片尾字幕段）；此前不记标记，
+            // 开了片尾跳过的书已听数永远不涨。先记再切章。
+            markCurrentChapterFinished()
+            advanceToNextChapter()
         }
     }
 

@@ -4,7 +4,7 @@ struct SpeedSheet: View {
     @Binding var speed: Float
     let onSelect: (Float) -> Void
     @Environment(\.dismiss) private var dismiss
-    let presets: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0]
+    let presets: [Float] = PlaybackManager.speedPresets
 
     var body: some View {
         NavigationStack {

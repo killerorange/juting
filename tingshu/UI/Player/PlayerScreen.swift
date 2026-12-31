@@ -57,7 +57,7 @@ struct PlayerScreen: View {
 
     // MARK: - 定时 / 倍速弹出菜单
 
-    private static let speedPresets: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0]
+    private static let speedPresets: [Float] = PlaybackManager.speedPresets
     private static let timerMinutePresets = [5, 10, 15, 30, 45, 60, 90]
 
     private var speedMenu: some View {

@@ -65,6 +65,12 @@ final class ProfileAvatarStore {
         }
     }
 
+    /// 数据备份导出：自定义头像 JPEG 原始数据，无自定义时 nil。
+    func exportData() -> Data? {
+        guard hasCustomAvatar else { return nil }
+        return try? Data(contentsOf: fileURL)
+    }
+
     /// 删除自定义头像，恢复默认橙色耳机。
     func reset() {
         try? FileManager.default.removeItem(at: fileURL)

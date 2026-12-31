@@ -1,10 +1,10 @@
 import XCTest
 @testable import tingshu
 
-/// UI 增强回归测试（对齐 abts 详情页三项交互）：
+/// 详情页回归测试：
 /// 1. 章节标题序号去重——行为级，正则纯函数正反例；
 /// 2. 已听 ✓ + 置灰 + 目录计数——源码形态守卫（SwiftUI View 无法脱离宿主实例化）；
-/// 3. 正序/倒序——源码形态守卫，且必须保持播放队列口径不变。
+/// 3. 章节固定正序，目录头不保留定位/排序按钮。
 final class AlbumChapterUITests: XCTestCase {
 
     // MARK: - 1. 标题序号去重（行为级）
@@ -51,24 +51,25 @@ final class AlbumChapterUITests: XCTestCase {
         return src
     }
 
-    /// 三种交互必须都接在章节 Section：已听✓、目录计数、正序/倒序。
-    func testAlbumScreenWiresThreeInteractions() throws {
+    /// 章节 Section 保留已听✓与目录计数，目录头只保留选择入口。
+    func testAlbumScreenWiresChapterInteractions() throws {
         let src = try Self.albumSource()
         XCTAssertTrue(src.contains("album_chapter_done_"), "已听章节 ✓ 锚点缺失")
         XCTAssertTrue(src.contains("已听完 \\("), "目录已听计数缺失")
-        XCTAssertTrue(src.contains("chaptersReversed"), "正序/倒序状态缺失")
-        XCTAssertTrue(src.contains("album_chapter_order_toggle"), "排序切换锚点缺失")
+        XCTAssertTrue(src.contains("album_download_select_toggle"), "选择入口缺失")
+        XCTAssertFalse(src.contains("定位当前章"), "目录头不应保留定位按钮")
+        XCTAssertFalse(src.contains("album_chapter_order_toggle"), "目录头不应保留排序按钮")
     }
 
-    /// 倒序只能作用于展示，playChapter 必须传原 chapters——防止改序后 chapterIdx 错位。
-    func testReversedOrderDoesNotTouchPlayQueue() throws {
+    /// 章节固定正序，playChapter 必须传原 chapters——防止 chapterIdx 错位。
+    func testForwardOrderDoesNotTouchPlayQueue() throws {
         let src = try Self.albumSource()
         XCTAssertTrue(src.contains("row.position + 1"), "按原队列位置显示从 1 开始的章号")
-        XCTAssertTrue(src.contains("startArrayPosition: position"), "分段和倒序不得改变播放下标")
+        XCTAssertTrue(src.contains("startArrayPosition: position"), "分段不得改变播放下标")
         XCTAssertTrue(src.contains("ForEach(displayedChapters)"), "展示必须用 displayedChapters")
         XCTAssertTrue(src.contains("startPlayback(ch)"), "点击必须仍按原章对象播放")
-        XCTAssertTrue(src.contains("chaptersReversed ? Array(selected.reversed()) : selected"),
-                      "displayedChapters 必须只改展示顺序")
+        XCTAssertTrue(src.contains("return range.map { DirectoryRow(position: $0, chapter: chapters[$0]) }"),
+                      "displayedChapters 必须固定正序")
         XCTAssertFalse(src.contains("playChapter(displayedChapters"), "不得把展示顺序写入播放路径")
     }
 

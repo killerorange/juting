@@ -22,8 +22,6 @@ struct AlbumScreen: View {
     @State private var didScrollToCurrent = false
     /// build 54：打开本书的历史定位结论（nil = 无历史，需求 d 行为不变）
     @State private var resumePlan: OpenResumePlan?
-    /// UI 增强：章节目录正序/倒序（仅展示顺序，不改变播放队列与 chapterIdx 口径）
-    @State private var chaptersReversed = false
     /// 多选下载：选择模式开关 + 已选章节的数组位置（跨分组保留，位置口径与下载队列一致）
     @State private var isSelectingForDownload = false
     @State private var selectedPositions: Set<Int> = []
@@ -38,8 +36,7 @@ struct AlbumScreen: View {
     @Query private var allFavorites: [FavoriteModel]
     @Query private var allHistory: [HistoryModel]
 
-    /// UI 增强：章节展示顺序。倒序仅作用于本页 ForEach，playChapter 仍传原 chapters，
-    /// 保证播放队列下标与 chapterIdx 口径不变（abts 同为纯展示层顺序切换）。
+    /// 章节固定正序展示，position 始终对应原播放队列下标。
     private struct DirectoryRow: Identifiable {
         let position: Int
         let chapter: Chapter
@@ -48,8 +45,7 @@ struct AlbumScreen: View {
 
     private var displayedChapters: [DirectoryRow] {
         let range = ChapterRanges.bounds(total: chapters.count, group: selectedGroup)
-        let selected = range.map { DirectoryRow(position: $0, chapter: chapters[$0]) }
-        return chaptersReversed ? Array(selected.reversed()) : selected
+        return range.map { DirectoryRow(position: $0, chapter: chapters[$0]) }
     }
 
     /// v2.0.10：相关推荐候选 = 本地收藏 + 历史（去重），纯函数打分。
@@ -78,7 +74,8 @@ struct AlbumScreen: View {
     }
 
     private var completed: Set<Int64> {
-        ListeningLibrary.shared.completed(album.listeningKey)
+        let _ = ListeningLibrary.shared.revision // 已听标记变更时刷新目录 ✓ 与计数
+        return ListeningLibrary.shared.completed(album.listeningKey)
     }
 
     var body: some View {
@@ -143,7 +140,7 @@ struct AlbumScreen: View {
                         Text("刷新失败，保留上次加载的目录。可下拉重试。")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
-                    // UI 增强：目录头「已听 N / 共 M 章」+ 正序/倒序切换（abts 同款交互）
+                    // 目录头：标题与已听计数在左，「选择」在右。
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("目录（\(chapters.count) 章）")
@@ -171,43 +168,9 @@ struct AlbumScreen: View {
                         .font(.subheadline)
                         .frame(height: 40)
                         .accessibilityIdentifier("album_download_select_toggle")
-                        if !isSelectingForDownload {
-                        if let index = chapters.firstIndex(where: isCurrentChapter) {
-                            Button {
-                                selectedGroup = ChapterRanges.group(of: index, total: chapters.count)
-                                let id = chapters[index].chapterId
-                                DispatchQueue.main.async { proxy.scrollTo(id, anchor: .center) }
-                            } label: {
-                                Image(systemName: "scope")
-                                    .font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(Color.accentColor)
-                                    .frame(width: 40, height: 40)
-                                    .glassSurface(in: Circle(), interactive: true)
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("定位当前章")
-                        }
-                        Button {
-                            chaptersReversed.toggle()
-                            selectedGroup = chaptersReversed
-                                ? ChapterRanges.group(of: chapters.count - 1, total: chapters.count) : 0
-                        } label: {
-                            Image(systemName: chaptersReversed ? "arrow.down" : "arrow.up")
-                                .font(.system(size: 16, weight: .medium))
-                                .foregroundStyle(Color.accentColor)
-                                .frame(width: 40, height: 40)
-                                .glassSurface(in: Circle(), interactive: true)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(chaptersReversed ? "倒序" : "正序")
-                        .accessibilityIdentifier("album_chapter_order_toggle")
-                        }
                     }
                     if ChapterRanges.enabled(chapters.count) {
-                        ChapterRangeBar(total: chapters.count, selected: selectedGroup,
-                                        reversed: chaptersReversed) { group in
+                        ChapterRangeBar(total: chapters.count, selected: selectedGroup) { group in
                             selectedGroup = group
                         }
                         .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
@@ -550,7 +513,8 @@ struct AlbumScreen: View {
             album: album,
             chapters: chapters,
             startArrayPosition: position,
-            startPosMs: resumeMs)
+            startPosMs: resumeMs,
+            markingSkippedChapters: true)
     }
 
     // MARK: - 多选下载

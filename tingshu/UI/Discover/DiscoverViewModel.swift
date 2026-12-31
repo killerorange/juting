@@ -37,10 +37,13 @@ final class DiscoverViewModel {
     /// build 24（存量 P2）：加载更多失败的用户可见反馈——轻量提示 + 重试入口，
     /// 不弹窗打断；成功后自动清除。与 loadError 分离：loadMore 失败不该清空已加载列表。
     var loadMoreFailed = false
+    /// 首屏是否正在加载（UI 据此显示骨架占位，避免空白等待）。
+    private(set) var isLoading = false
+    /// 是否完成过至少一次第 1 页加载（区分「还没开始」与「结果为空」）。
+    private(set) var hasLoadedOnce = false
     private var currentPage = 1
     private var currentCacheKey = "tingyou|recommend"
     private var currentTarget: LoadTarget = .tingyouRank(section: "recommend")
-    private var isLoading = false
     private var repo: (any DiscoverDataLoading)?
     private var cache: (any DiscoverCacheStore)?
     /// v2.1.2：冷启动竞态暂存目标。repo 未注入 / 已有加载在跑时不静默丢弃，
@@ -172,6 +175,7 @@ final class DiscoverViewModel {
             guard currentTarget == target,
                   pendingTarget == nil || pendingTarget == target else {
                 isLoading = false
+        hasLoadedOnce = true
                 await drainPendingTarget()
                 return
             }
@@ -179,13 +183,14 @@ final class DiscoverViewModel {
             hasMore = result.hasMore
             if !result.items.isEmpty {
                 remember(currentCacheKey, albums: result.items)
-                try? cache?.saveSection(currentCacheKey, albums: result.items)
+                saveCacheInBackground(key: currentCacheKey, albums: result.items)
             }
         } catch {
             // v2.5.7：目标已切换（含排队新目标）时，不把旧源的错误/旧缓存写进当前页面。
             guard currentTarget == target,
                   pendingTarget == nil || pendingTarget == target else {
                 isLoading = false
+        hasLoadedOnce = true
                 return
             }
             // v2.4.2：网络失败时用过期缓存兜底（比空白页好），仍如实显示错误。
@@ -197,6 +202,7 @@ final class DiscoverViewModel {
             print("Discover load error: \(error)")
         }
         isLoading = false
+        hasLoadedOnce = true
     }
 
     /// 瞬时故障判定：连接级 URLError、APIClient 传输层重试耗尽错误，
@@ -257,7 +263,7 @@ final class DiscoverViewModel {
             loadMoreFailed = false
             // v2.4.2：翻页结果落盘（仅前 3 页，控制磁盘占用；离线可翻页）。
             if currentPage <= 3 {
-                try? cache?.saveSection(currentCacheKey, albums: albums)
+                saveCacheInBackground(key: currentCacheKey, albums: albums)
             }
         } catch {
             guard currentTarget == target,
@@ -284,6 +290,13 @@ final class DiscoverViewModel {
     }
 
     private func fetch(target: LoadTarget, page: Int) async throws -> PagedResult<Album> {
+        // 首次进入发现页若启动预热还在跑，直接等同一请求的结果，
+        // 不再重复发一遍相同请求（预热完成则走磁盘缓存秒显）。
+        if page == 1, case .category(let src, let categoryId) = target,
+           src == SourceRegistry.TINGYOU, categoryId == "recommend",
+           let warmed = await LaunchPreloader.awaitRecommendIfRunning() {
+            return PagedResult(items: warmed.albums, hasMore: warmed.hasMore)
+        }
         switch target {
         case .tingyouRank(let section):
             return try await repo!.loadRank(section: section, page: page)
@@ -309,13 +322,19 @@ final class DiscoverViewModel {
                 let paged = try await fetch(target: target, page: 1)
                 if !paged.items.isEmpty {
                     remember(key, albums: paged.items)
-                    try? cache?.saveSection(key, albums: paged.items)
+                    saveCacheInBackground(key: key, albums: paged.items)
                 }
             } catch {
                 // 预热失败不影响前台浏览。
             }
             prewarmingKeys.remove(key)
         }
+    }
+
+    /// 磁盘缓存写入（JSON 编码 + 文件写）放后台，不占主线程首帧。
+    private func saveCacheInBackground(key: String, albums: [Album]) {
+        guard let cache else { return }
+        Task.detached(priority: .utility) { try? cache.saveSection(key, albums: albums) }
     }
 
     private func remember(_ key: String, albums: [Album]) {

@@ -17,7 +17,7 @@ final class LaunchAndUpdateTests: XCTestCase {
     func testNoSplashAndPreloaderOnIOS() throws {
         let preload = try Self.source("tingshu/Services/LaunchPreloader.swift")
         XCTAssertTrue(preload.contains("static func run(container: AppContainer) async"))
-        XCTAssertTrue(preload.contains("SourceRegistry.TINGYOU, \"recommend\""))
+        XCTAssertTrue(preload.contains("categoryId: \"recommend\""))
         XCTAssertFalse(preload.contains("autoCheckOnLaunch"), "更新检测不得在预热里重复")
 
         let content = try Self.source("tingshu/UI/ContentView.swift")
