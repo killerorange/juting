@@ -36,6 +36,7 @@ struct MiniPlayerBar: View {
                                 .lineLimit(1)
                             if let pm, pm.durationMs > 0 {
                                 ProgressView(value: max(0, min(1, Double(pm.currentPositionMs)/Double(pm.durationMs))))
+                                    .tint(.primary)
                             }
                             Text(pm?.currentChapterTitle.isEmpty == false ? pm!.currentChapterTitle : "")
                                 .font(.caption)
@@ -53,9 +54,9 @@ struct MiniPlayerBar: View {
                     }) {
                         Image(systemName: pm?.playbackError != nil ? "arrow.clockwise" : (pm?.isPlaying ?? false) ? "pause.fill" : "play.fill")
                             .font(.title3)
-                            .foregroundStyle(.white)
+                            .foregroundStyle(Color(.systemBackground))
                             .frame(width: 40, height: 40)
-                            .background(Color.accentColor)
+                            .background(Color.primary)
                             .clipShape(Circle())
                     }
                     .buttonStyle(.plain)
