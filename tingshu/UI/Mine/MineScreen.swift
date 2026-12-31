@@ -241,6 +241,14 @@ struct MineScreen: View {
                     }.accessibilityIdentifier("mine_data_backup")
                 }
 
+                Section("AI") {
+                    NavigationLink {
+                        ChapterSummarySettingsScreen()
+                    } label: {
+                        settingsLabel("AI 小结", systemImage: "text.book.closed")
+                    }.accessibilityIdentifier("mine_summary_ai")
+                }
+
                 Section("关于") {
                     HStack {
                         settingsLabel("橘听", systemImage: "headphones")
@@ -254,7 +262,7 @@ struct MineScreen: View {
                     } label: {
                         settingsLabel("免责声明", systemImage: "doc.text")
                     }
-                    Text("基于开源项目 tangxl00/tingshu（MIT 协议）改造。")
+                    Text("基于开源项目 tangxl00/tingshu（MIT 协议）改造；播放页与迷你播放栏参照 Coda（AGPL-3.0）骨架与动画改造。本软件以 AGPL-3.0 发布，许可证见仓库 LICENSE。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
