@@ -68,15 +68,27 @@ final class JutingAutoUITests: XCTestCase {
                       "播放页点爱心应切未收藏")
         app.buttons["收藏"].tap()
         XCTAssertTrue(app.buttons["取消收藏"].waitForExistence(timeout: 5))
+
+        // 文稿模式：种子文稿自动显示，当前句（152 秒处第 3 句）可见；
+        // 点句跳转后文稿仍在（seek 不关卡）。
+        XCTAssertTrue(element("transcript_card").waitForExistence(timeout: 5),
+                      "文稿卡未自动显示")
+        let currentSentence = element("transcript_sentence_2")
+        XCTAssertTrue(currentSentence.waitForExistence(timeout: 5),
+                      "文稿当前句未出现")
+        screenshot("05-transcript")
+        element("transcript_sentence_0").tap()
+        XCTAssertTrue(element("transcript_card").waitForExistence(timeout: 5),
+                      "点句跳转后文稿卡应保留")
         app.buttons["完成"].tap()
 
-        // 3) 发现页（只断言页面骨架，不等实时榜单数据）
+        // 4) 发现页（只断言页面骨架，不等实时榜单数据）
         app.tabBars.buttons["发现"].tap()
         XCTAssertTrue(app.navigationBars["发现"].waitForExistence(timeout: 10),
                       "发现页未出现")
-        screenshot("05-discover")
+        screenshot("06-discover")
 
-        // 4) 设置页资料卡 → 收听统计
+        // 5) 设置页资料卡 → 收听统计
         // 顺序注意：搜索放最后。iOS 26 点搜索圆圈后底栏形变成搜索框，
         // 其余 Tab 钮命中点移出屏幕（构建 #43 实测 {-1,-1} 点不到），
         // 先测设置再进搜索，避免依赖系统取消形变的退出路径。
@@ -85,18 +97,18 @@ final class JutingAutoUITests: XCTestCase {
         XCTAssertTrue(element("profile_avatar").waitForExistence(timeout: 10),
                       "设置资料卡未出现")
         XCTAssertTrue(app.staticTexts["收听时长"].exists)
-        screenshot("06-settings-profile")
+        screenshot("07-settings-profile")
         app.staticTexts["收听时长"].tap()
         XCTAssertTrue(app.navigationBars["收听统计"].waitForExistence(timeout: 10),
                       "收听统计页未出现")
         XCTAssertTrue(app.staticTexts["单书排行"].waitForExistence(timeout: 5),
                       "统计页种子排行未出现")
-        screenshot("07-listening-stats")
+        screenshot("08-listening-stats")
         app.navigationBars.buttons.firstMatch.tap()
         XCTAssertTrue(element("profile_avatar").waitForExistence(timeout: 10),
                       "返回设置页失败")
 
-        // 5) 搜索圆圈：点底栏右侧搜索入口进搜索页（放最后，见上）
+        // 6) 搜索圆圈：点底栏右侧搜索入口进搜索页（放最后，见上）
         let searchTab = app.tabBars.buttons["搜索"]
         if searchTab.exists {
             searchTab.tap()
@@ -106,6 +118,6 @@ final class JutingAutoUITests: XCTestCase {
         }
         XCTAssertTrue(app.navigationBars["搜索"].waitForExistence(timeout: 10),
                       "搜索页未出现")
-        screenshot("08-search")
+        screenshot("09-search")
     }
 }
