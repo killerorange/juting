@@ -67,7 +67,7 @@ struct ListeningTrendScreen: View {
                 HStack(spacing: 12) {
                     statCard(title: "已听集数",
                              value: "\(ListeningLibrary.shared.totalFinishedCount) 集")
-                    statCard(title: "收听书籍", value: "\(favorites.count) 本")
+                    statCard(title: "收听书籍", value: "\(listenedBookCount) 本")
                 }
 
                 if currentBars.contains(where: { $0.ms > 0 }) {
@@ -134,17 +134,16 @@ struct ListeningTrendScreen: View {
                     .presentationDragIndicator(.visible)
             }
         }
-        .confirmationDialog("删除这本书的统计记录？",
-                            isPresented: Binding(get: { pendingDelete != nil },
-                                                 set: { if !$0 { pendingDelete = nil } }),
-                            titleVisibility: .visible) {
-            Button("删除后无法恢复", role: .destructive) {
+        .alert("删除这本书的统计记录？",
+               isPresented: Binding(get: { pendingDelete != nil },
+                                    set: { if !$0 { pendingDelete = nil } })) {
+            Button("删除", role: .destructive) {
                 if let book = pendingDelete { deleteStat(book) }
                 pendingDelete = nil
             }
             Button("取消", role: .cancel) { pendingDelete = nil }
         } message: {
-            Text("「\(pendingDelete?.title ?? "")」的收听时长与已听集数将从统计中移除，总时长与按天记录不受影响。")
+            Text("「\(pendingDelete?.title ?? "")」的收听时长和已听集数将从统计中移除，删除后无法恢复。")
         }
         .onAppear { refreshTick += 1 }
         .onChange(of: period) { _, _ in offset = 0; selectedBar = nil }
@@ -417,6 +416,18 @@ struct ListeningTrendScreen: View {
         }
     }
 
+    /// 收听书籍数：有收听时长或已听集数的书（删统计后即时减少，
+    /// 不再用书架收藏数冒充）。
+    private var listenedBookCount: Int {
+        _ = refreshTick
+        _ = store?.revision
+        _ = ListeningLibrary.shared.revision
+        let keys = Set((store?.bookMs ?? [:]).filter { $0.value > 0 }.keys)
+            .union(ListeningLibrary.shared.heardKeys)
+            .subtracting(store?.hiddenBookKeys ?? [])
+        return keys.count
+    }
+
     private var visibleRanking: [BookStat] {
         showAllBooks ? ranking : Array(ranking.prefix(5))
     }
@@ -455,8 +466,10 @@ struct ListeningTrendScreen: View {
     }
 
     private func deleteStat(_ book: BookStat) {
-        // 只删统计排行，不清已听勾选（详情页章节已听标记保留）
+        // 全量扣减：时长从总/按天/按小时移除，已听集数清零，
+        // 统计页与资料卡靠 revision + refreshTick 即时刷新。
         store?.removeBookStat(book.key)
+        ListeningLibrary.shared.clear(book.key)
         refreshTick += 1
     }
 
