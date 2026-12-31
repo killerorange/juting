@@ -30,13 +30,11 @@ struct MineScreen: View {
     @Query private var favorites: [FavoriteModel]
     @AppStorage("cacheLastFreedBytes") private var cacheLastFreedBytes: Int = 0
 
-    /// 展示版本号：动态读 Bundle 的 CFBundleShortVersionString / CFBundleVersion，
-    /// 与 project.yml 构建设置永远同源，杜绝静态字面量漂移。
+    /// 展示版本号：动态读 Bundle 的 CFBundleShortVersionString，
+    /// 与 project.yml 构建设置永远同源；不展示括号内构建号。
     static var displayVersion: String {
         let info = Bundle.main.infoDictionary ?? [:]
-        let short = info["CFBundleShortVersionString"] as? String ?? "unknown"
-        let build = info["CFBundleVersion"] as? String ?? "unknown"
-        return "\(short) (\(build))"
+        return info["CFBundleShortVersionString"] as? String ?? "unknown"
     }
 
     /// 设置行标签：图标统一系统蓝、文字主色（照橘读设置页 Label 默认蓝图标）。
