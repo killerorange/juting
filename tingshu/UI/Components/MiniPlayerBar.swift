@@ -1,106 +1,157 @@
 import SwiftUI
 
-/**
- * 吸底迷你播放条（对应 Android MiniPlayerBar）。
- * - 无播放会话时整体隐藏、不占位
- * - 封面 + 书名 + 章节名 + 播放/暂停按钮
- * - 点击条身进入播放器页（同队列续播）
- * - 播放/暂停按钮只切换播放、不跳转
- */
+/// 迷你播放栏（v1.3.0，参照 Coda PlayerBar 胶囊条改造，AGPL-3.0）：
+/// 悬浮圆角玻璃条，左小封面、中间书名+章节、右上一章/暂停播放/下一章，
+/// 底部一条细进度线（Coda AppleMusicCapsuleScrubber 同思路）；
+/// 点条身展开播放页。搜索页/选择模式隐藏规则在 ContentView 保留。
 struct MiniPlayerBar: View {
     @Environment(\.appContainer) private var container
     let onTap: () -> Void
 
     private var pm: PlaybackManager? { container?.playbackManager }
     private var hasMedia: Bool {
-        guard let pm = pm else { return false }
+        guard let pm else { return false }
         return !pm.currentAlbumTitle.isEmpty
     }
 
     var body: some View {
         Group {
             if hasMedia {
-                HStack(spacing: 10) {
-                    // Cover (tap -> player)
-                    Button(action: onTap) {
-                        CoverImage(url: pm?.coverUrl, size: 40, source: pm?.currentAlbum?.source)
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                    }
-                    .buttonStyle(.plain)
+                ZStack(alignment: .bottom) {
+                    HStack(spacing: 10) {
+                        Button(action: onTap) {
+                            CoverImage(url: pm?.coverUrl, size: 42,
+                                       source: pm?.currentAlbum?.source)
+                                .clipShape(RoundedRectangle(
+                                    cornerRadius: 8, style: .continuous))
+                                .shadow(color: .black.opacity(0.14),
+                                        radius: 3, y: 1)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("打开播放页")
 
-                    // Title + chapter (tap -> player)
-                    Button(action: onTap) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(pm?.currentAlbumTitle.isEmpty == false ? pm!.currentAlbumTitle : "正在播放")
-                                .font(.subheadline)
-                                .lineLimit(1)
-                            if let pm {
-                                MiniProgressView(pm: pm)
+                        Button(action: onTap) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(pm?.currentAlbumTitle.isEmpty == false
+                                     ? pm!.currentAlbumTitle : "正在播放")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .lineLimit(1)
+                                Text(pm?.currentChapterTitle ?? "")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                             }
-                            Text(pm?.currentChapterTitle.isEmpty == false ? pm!.currentChapterTitle : "")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        transportButton("backward.fill", label: "上一章",
+                                        identifier: "mini_previous_chapter") {
+                            pm?.previousChapter()
+                        }
+                        Button {
+                            if pm?.playbackError != nil {
+                                pm?.retryCurrentChapter()
+                            } else {
+                                pm?.togglePlayPause()
+                            }
+                        } label: {
+                            Image(systemName: pm?.playbackError != nil
+                                  ? "arrow.clockwise"
+                                  : (pm?.isPlaying ?? false)
+                                      ? "pause.fill" : "play.fill")
+                                .font(.title3)
+                                .frame(width: 40, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel((pm?.isPlaying ?? false) ? "暂停" : "播放")
+                        .accessibilityIdentifier("mini_play_pause")
+                        transportButton("forward.fill", label: "下一章",
+                                        identifier: "mini_next_chapter") {
+                            pm?.nextChapter()
                         }
                     }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                    .padding(.bottom, 10)
 
-                    Spacer()
-
-                    // Play/Pause button
-                    Button(action: {
-                        if pm?.playbackError != nil { pm?.retryCurrentChapter() } else { pm?.togglePlayPause() }
-                    }) {
-                        Image(systemName: pm?.playbackError != nil ? "arrow.clockwise" : (pm?.isPlaying ?? false) ? "pause.fill" : "play.fill")
-                            .font(.title3)
-                            .foregroundStyle(Color.white)
-                            .frame(width: 40, height: 40)
-                            .background(Color.accentColor)
-                            .clipShape(Circle())
+                    if let pm {
+                        MiniProgressLine(pm: pm)
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 3)
                     }
-                    .buttonStyle(.plain)
-                    // build 45.2 · CI 第二轮（反馈 2 修复）：mini 播放/暂停按钮
-                    // 补无障碍锚（与 PlayerScreen 同口径）——此前纯 SF Symbol
-                    // 无文本，XCUITest「暂停」判据看不见 mini 栏的播放态
-                    //（用例 H 的判据锚错面：点集后 App 停在详情页 + MiniPlayerBar）。
-                    // 顺带是 VoiceOver 正确行为。
-                    .accessibilityLabel((pm?.isPlaying ?? false) ? "暂停" : "播放")
-                    .accessibilityIdentifier("mini_play_pause")
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .simultaneousGesture(DragGesture().onEnded { if $0.translation.height < -24 { onTap() } })
+                .simultaneousGesture(
+                    DragGesture().onEnded {
+                        if $0.translation.height < -24 { onTap() }
+                    })
                 .contextMenu {
-                    if let album = pm?.currentAlbum, let repo = container?.albumRepository {
-                        Button("加入收藏", systemImage: "heart") {
+                    if let album = pm?.currentAlbum,
+                       let repo = container?.albumRepository {
+                        Button("加入书架", systemImage: "star") {
                             Task {
-                                if !(await repo.isFavorite(src: album.source, albumId: album.albumId)) {
+                                if !(await repo.isFavorite(
+                                    src: album.source, albumId: album.albumId)) {
                                     await repo.addFavorite(album: album)
                                 }
                             }
                         }
                     }
-                    Button("听完本章") { pm?.applySleepTimer(config: SleepTimerConfig(mode: .endOfChapter)) }
-                    Button("30 分钟") { pm?.applySleepTimer(config: SleepTimerConfig(mode: .countdown, minutes: 30)) }
-                    ForEach([Float(1),1.25,1.5,1.75,2], id: \.self) { s in
+                    Button("听完本章") {
+                        pm?.applySleepTimer(
+                            config: SleepTimerConfig(mode: .endOfChapter))
+                    }
+                    Button("30 分钟") {
+                        pm?.applySleepTimer(
+                            config: SleepTimerConfig(mode: .countdown, minutes: 30))
+                    }
+                    ForEach(PlaybackManager.speedPresets, id: \.self) { s in
                         Button(ListeningLibrary.rate(s)) { pm?.speed = s }
                     }
                 }
-                .glassCard(cornerRadius: 22)
+                .glassCard(cornerRadius: 24)
                 .padding(.horizontal, 12)
             }
         }
     }
+
+    private func transportButton(_ symbol: String, label: String,
+                                 identifier: String,
+                                 action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.body)
+                .frame(width: 34, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier(identifier)
+    }
 }
 
-/// 进度条隔离子视图：currentPositionMs 每秒跳动，只重绘这一小条，
-/// 不牵连迷你条整条液态玻璃与封面重绘（此前整条 body 每秒重算）。
-private struct MiniProgressView: View {
+/// 底部细进度线（隔离 1Hz 刷新，不牵连整条玻璃重绘）。
+private struct MiniProgressLine: View {
     let pm: PlaybackManager
     var body: some View {
-        if pm.durationMs > 0 {
-            ProgressView(value: max(0, min(1, Double(pm.currentPositionMs) / Double(pm.durationMs))))
-                .tint(Color.accentColor)
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.primary.opacity(0.14))
+                Capsule()
+                    .fill(Color.accentColor)
+                    .frame(width: geo.size.width * fraction)
+            }
         }
+        .frame(height: 2.5)
+        .accessibilityHidden(true)
+    }
+
+    private var fraction: CGFloat {
+        guard pm.durationMs > 0 else { return 0 }
+        return CGFloat(max(0, min(1,
+            Double(pm.currentPositionMs) / Double(pm.durationMs))))
     }
 }
