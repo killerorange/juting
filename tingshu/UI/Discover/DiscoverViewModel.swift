@@ -172,6 +172,7 @@ final class DiscoverViewModel {
             guard currentTarget == target,
                   pendingTarget == nil || pendingTarget == target else {
                 isLoading = false
+                await drainPendingTarget()
                 return
             }
             albums = result.items
@@ -249,8 +250,8 @@ final class DiscoverViewModel {
             }
             // 发现页增强：翻页追加前按 albumId 去重，避免接口偶发重复条目
             // 在列表里出现两次（首屏 load 不在此路径，无需处理）。
-            let seen = Set(albums.map(\.albumId))
-            let fresh = result.items.filter { !seen.contains($0.albumId) }
+            var seen = Set(albums.map(\.albumId))
+            let fresh = result.items.filter { seen.insert($0.albumId).inserted }
             albums.append(contentsOf: fresh)
             hasMore = result.hasMore
             loadMoreFailed = false
@@ -259,6 +260,12 @@ final class DiscoverViewModel {
                 try? cache?.saveSection(currentCacheKey, albums: albums)
             }
         } catch {
+            guard currentTarget == target,
+                  pendingTarget == nil || pendingTarget == target else {
+                isLoading = false
+                await drainPendingTarget()
+                return
+            }
             currentPage = page - 1 // 失败回退到失败页之前，允许重试同一页
             // build 24（存量 P2）：失败置轻量反馈态（UI 尾部显示提示 + 重试入口），
             // 不清空已加载列表、不弹窗打断
@@ -266,6 +273,14 @@ final class DiscoverViewModel {
             print("Discover loadMore error: \(error)")
         }
         isLoading = false
+        await drainPendingTarget()
+    }
+
+    /// loadMore 期间切分类排队的目标，结束后补跑，避免页面停在缓存/空列表。
+    private func drainPendingTarget() async {
+        guard let queued = pendingTarget else { return }
+        pendingTarget = nil
+        await load(target: queued)
     }
 
     private func fetch(target: LoadTarget, page: Int) async throws -> PagedResult<Album> {

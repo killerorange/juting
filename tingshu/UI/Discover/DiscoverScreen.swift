@@ -482,9 +482,9 @@ struct DiscoverScreen: View {
 
     /// 追加一页结果并按源+专辑 id 去重（接口翻页偶有重叠）。
     private func appendSearchResults(_ albums: [Album]) {
-        let existing = Set(searchResults.map { "\($0.source)|\($0.albumId)" })
+        var existing = Set(searchResults.map { "\($0.source)|\($0.albumId)" })
         searchResults.append(contentsOf: albums.filter {
-            !existing.contains("\($0.source)|\($0.albumId)")
+            existing.insert("\($0.source)|\($0.albumId)").inserted
         })
     }
 

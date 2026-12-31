@@ -62,6 +62,7 @@ final class ListeningTimeStore {
     /// 橘听收听统计：按书收听时长（listeningKey → 毫秒）与书名，从统计页上线起记。
     private let kBookMs = "listening_book_ms"
     private let kBookTitle = "listening_book_title"
+    private let kBookHidden = "listening_book_hidden"
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) { self.defaults = defaults }
@@ -151,6 +152,11 @@ final class ListeningTimeStore {
         }
         defaults.set(hourly, forKey: kHourly)
         if let bookKey, !bookKey.isEmpty {
+            // 重新收听后从排行隐藏名单移除
+            var hidden = Set(defaults.stringArray(forKey: kBookHidden) ?? [])
+            if hidden.remove(bookKey) != nil {
+                defaults.set(Array(hidden), forKey: kBookHidden)
+            }
             var books = defaults.dictionary(forKey: kBookMs) as? [String: NSNumber] ?? [:]
             books[bookKey] = NSNumber(value: (books[bookKey]?.int64Value ?? 0) + ms)
             defaults.set(books, forKey: kBookMs)
@@ -196,8 +202,17 @@ final class ListeningTimeStore {
         defaults.dictionary(forKey: kBookTitle) as? [String: String] ?? [:]
     }
 
-    /// 删除某书统计记录（按书时长 + 书名）；总时长/按天历史不回溯扣减。
+    /// 排行中隐藏的书（用户左滑删除统计后，历史已听集数仍保留）。
+    var hiddenBookKeys: Set<String> {
+        Set(defaults.stringArray(forKey: kBookHidden) ?? [])
+    }
+
+    /// 删除某书统计记录（按书时长 + 书名 + 排行隐藏）；总时长/按天历史
+    /// 与已听勾选不回溯扣减。
     func removeBookStat(_ key: String) {
+        var hidden = hiddenBookKeys
+        hidden.insert(key)
+        defaults.set(Array(hidden), forKey: kBookHidden)
         var books = defaults.dictionary(forKey: kBookMs) as? [String: NSNumber] ?? [:]
         books.removeValue(forKey: key)
         defaults.set(books, forKey: kBookMs)

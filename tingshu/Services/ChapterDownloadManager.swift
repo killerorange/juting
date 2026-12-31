@@ -36,6 +36,7 @@ final class ChapterDownloadManager {
     private var repository: PlaybackRepository?
     private var activeTask: URLSessionDownloadTask?
     private var activeId: String?
+    private var activeToken: UUID?
     private var delegate: DownloadDelegate?
     @ObservationIgnored private lazy var session: URLSession = {
         let config = URLSessionConfiguration.default
@@ -118,6 +119,7 @@ final class ChapterDownloadManager {
             activeTask?.cancel()
             activeTask = nil
             activeId = nil
+            activeToken = nil
         }
         guard let i = records.firstIndex(where: { $0.id == id }) else { return }
         if let rel = records[i].relativePath {
@@ -146,6 +148,8 @@ final class ChapterDownloadManager {
         saveRecords()
         let record = records[i]
         activeId = record.id
+        let token = UUID()
+        activeToken = token
         Task { @MainActor in
             do {
                 guard let repository else { throw URLError(.unknown) }
@@ -153,26 +157,30 @@ final class ChapterDownloadManager {
                     src: record.album.source, albumId: record.album.albumId,
                     chapterIdx: record.chapterIndex, detailPath: record.album.detailPath)
                 guard let url = URL(string: urlString) else { throw URLError(.badURL) }
-                guard activeId == record.id else { return } // 已被删除
+                guard activeId == record.id, activeToken == token else { return } // 已被删除/重下
                 let task = session.downloadTask(with: url)
                 activeTask = task
-                delegate?.register(taskIdentifier: task.taskIdentifier, id: record.id)
+                delegate?.register(taskIdentifier: task.taskIdentifier, id: record.id, token: token)
                 task.resume()
             } catch {
-                finish(id: record.id, error: error)
+                finish(id: record.id, token: token, error: error)
             }
         }
     }
 
-    fileprivate func updateProgress(id: String, fraction: Double) {
-        guard let i = records.firstIndex(where: { $0.id == id }) else { return }
+    fileprivate func updateProgress(id: String, token: UUID, fraction: Double) {
+        guard activeId == id, activeToken == token,
+              let i = records.firstIndex(where: { $0.id == id }) else { return }
         records[i].progress = fraction
     }
 
-    fileprivate func finish(id: String, fileURL: URL? = nil, error: Error? = nil) {
+    fileprivate func finish(id: String, token: UUID, fileURL: URL? = nil, error: Error? = nil) {
+        // 旧 attempt 的迟到回调（删后立刻重下同章）不得误伤新记录
+        guard activeToken == token else { return }
         if activeId == id {
             activeTask = nil
             activeId = nil
+            activeToken = nil
         }
         guard let i = records.firstIndex(where: { $0.id == id }) else {
             processNext()
@@ -196,10 +204,13 @@ final class ChapterDownloadManager {
     }
 
     /// delegate 在临时文件被回收前同步调用：把文件挪到 Documents 目标位置。
-    fileprivate func destinationURL(for id: String, suggestedExtension ext: String) -> URL? {
-        guard let record = records.first(where: { $0.id == id }) else { return nil }
+    fileprivate func destinationURL(for id: String, token: UUID, suggestedExtension ext: String) -> URL? {
+        guard activeId == id, activeToken == token,
+              let record = records.first(where: { $0.id == id }) else { return nil }
+        // 文件夹带 albumId 防同名专辑路径碰撞覆盖
         let folder = Self.documentsDirectory
-            .appendingPathComponent(Self.sanitized(record.album.title), isDirectory: true)
+            .appendingPathComponent(Self.sanitized(record.album.title) + " (\(record.album.albumId))",
+                                    isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let name = String(format: "第%03d集 %@", record.position + 1,
                           Self.sanitized(record.chapterTitle))
@@ -272,7 +283,7 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
     private weak var manager: ChapterDownloadManager?
     private let pinning = PinningURLSessionDelegate()
     private let lock = NSLock()
-    private var idByTask: [Int: String] = [:]
+    private var idByTask: [Int: (id: String, token: UUID)] = [:]
 
     init(manager: ChapterDownloadManager) {
         self.manager = manager
@@ -285,11 +296,11 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
         pinning.urlSession(session, didReceive: challenge, completionHandler: completionHandler)
     }
 
-    func register(taskIdentifier: Int, id: String) {
-        lock.lock(); idByTask[taskIdentifier] = id; lock.unlock()
+    func register(taskIdentifier: Int, id: String, token: UUID) {
+        lock.lock(); idByTask[taskIdentifier] = (id, token); lock.unlock()
     }
 
-    private func recordId(for task: URLSessionTask) -> String? {
+    private func recordId(for task: URLSessionTask) -> (id: String, token: UUID)? {
         lock.lock(); defer { lock.unlock() }
         return idByTask[task.taskIdentifier]
     }
@@ -301,17 +312,33 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
-        guard totalBytesExpectedToWrite > 0, let id = recordId(for: downloadTask) else { return }
+        guard totalBytesExpectedToWrite > 0, let entry = recordId(for: downloadTask) else { return }
         let fraction = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
         Task { @MainActor [weak manager] in
-            manager?.updateProgress(id: id, fraction: fraction)
+            manager?.updateProgress(id: entry.id, token: entry.token, fraction: fraction)
         }
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
-        guard let id = recordId(for: downloadTask) else { return }
+        guard let entry = recordId(for: downloadTask) else { return }
         unregister(downloadTask)
+        let id = entry.id, token = entry.token
+        // HTTP 错误页不能当音频落盘标已下载
+        if let http = downloadTask.response as? HTTPURLResponse,
+           !(200..<300).contains(http.statusCode) {
+            Task { @MainActor [weak manager] in
+                manager?.finish(id: id, token: token, error: URLError(.badServerResponse))
+            }
+            return
+        }
+        let fileSize = (try? FileManager.default.attributesOfItem(atPath: location.path)[.size] as? Int64) ?? 0
+        guard fileSize > 0 else {
+            Task { @MainActor [weak manager] in
+                manager?.finish(id: id, token: token, error: URLError(.zeroByteResource))
+            }
+            return
+        }
         // 必须在回调返回前同步挪走临时文件
         let ext = Self.audioExtension(from: downloadTask.response?.url)
         var moved: URL?
@@ -320,7 +347,7 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
         Task { @MainActor [weak manager] in
             defer { semaphore.signal() }
             guard let manager,
-                  let dest = manager.destinationURL(for: id, suggestedExtension: ext)
+                  let dest = manager.destinationURL(for: id, token: token, suggestedExtension: ext)
             else { return }
             do {
                 try? FileManager.default.removeItem(at: dest)
@@ -332,16 +359,16 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
         }
         semaphore.wait()
         Task { @MainActor [weak manager] in
-            manager?.finish(id: id, fileURL: moved, error: failure)
+            manager?.finish(id: id, token: token, fileURL: moved, error: failure)
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     didCompleteWithError error: Error?) {
-        guard let error, let id = recordId(for: task) else { return }
+        guard let error, let entry = recordId(for: task) else { return }
         unregister(task)
         Task { @MainActor [weak manager] in
-            manager?.finish(id: id, error: error)
+            manager?.finish(id: entry.id, token: entry.token, error: error)
         }
     }
 

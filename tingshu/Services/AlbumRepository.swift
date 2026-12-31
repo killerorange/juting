@@ -250,7 +250,7 @@ actor AlbumRepository: PlaybackHistoryRecording {
         let req = SearchRequest(keyword: keyword, page: page)
         let resp: SearchResponse = try await apiClient.post("search", body: req)
         let albums = resp.results.map { $0.toDomain() }
-        return PagedResult(items: albums, hasMore: resp.hasMore ?? false)
+        return PagedResult(items: albums, hasMore: resp.hasMore ?? (albums.count >= 10))
     }
 
     func playUrl(albumId: Int64, chapterIdx: Int) async throws -> String {

@@ -391,6 +391,7 @@ struct ListeningTrendScreen: View {
         for fav in favorites { nameByKey["\(fav.src):\(fav.albumId)"] = fav.title }
         for h in history { nameByKey["\(h.src):\(h.albumId)"] = h.albumTitle }
         let keys = Set(bookMs.keys).union(ListeningLibrary.shared.heardKeys)
+            .subtracting(store?.hiddenBookKeys ?? [])
         return keys.map { key in
             BookStat(key: key,
                      title: nameByKey[key] ?? "未知书籍",
@@ -433,8 +434,8 @@ struct ListeningTrendScreen: View {
     }
 
     private func deleteStat(_ book: BookStat) {
+        // 只删统计排行，不清已听勾选（详情页章节已听标记保留）
         store?.removeBookStat(book.key)
-        ListeningLibrary.shared.clear(book.key)
         refreshTick += 1
     }
 
@@ -507,7 +508,7 @@ private struct ShareCardView: View {
                         in: RoundedRectangle(cornerRadius: 20, style: .continuous))
             if !topBooks.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("最近在听").font(.headline)
+                    Text("收听最多").font(.headline)
                     ForEach(Array(topBooks.enumerated()), id: \.element.id) { i, book in
                         HStack {
                             Text("\(i + 1)").foregroundStyle(.secondary)
