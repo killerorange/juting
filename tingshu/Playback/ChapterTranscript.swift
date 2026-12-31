@@ -1,0 +1,899 @@
+import AVFoundation
+import Foundation
+import Speech
+
+/// 文稿模式（v1.2.0，仿喜马拉雅 AI 文稿）：整章提前转写、句级时间戳、
+/// 播放时当前句高亮跟随、点句跳转。与实时字幕互补：有文稿优先文稿，
+/// 无文稿保留实时字幕入口。
+///
+/// 生成路径：
+/// - 已下载章节：下载完成自动生成；打开播放页时补生成（未授权不弹窗，
+///   等用户点「生成文稿」再请求权限）。
+/// - 在线章节：用户点「生成文稿」先入现有下载队列。下载闸门与在线流
+///   互斥（v1.0.8 防 -999 的修复不回退）：在线播放中下载排队，暂停/
+///   播完/切到本地章后继续，不与当前流并发抢连接。取舍是文稿要等
+///   下载真正跑完，但播放不断流优先。
+/// - 转写串行队列（一次一章，不抢 CPU/不触发系统识别并发限制），
+///   不阻塞播放；可取消（播放页取消钮、删下载连带取消并删文稿；
+///   切章只取消旧章「等下载」的在线生成，已下载章转写后台继续）。
+///
+/// 引擎：iOS 26 SpeechAnalyzer 文件分析优先（.audioTimeRange 逐词/
+/// 逐字时间戳）；不可用/模型下载失败/文件读不了时降级 SFSpeech，
+/// 按 50 秒分段导出临时音频逐段识别（单任务约 1 分钟上限），
+/// 段内时间戳加段偏移拼回整章。单段失败重试一次后跳过该段，
+/// 不让整章文稿全丢；全部为空才报失败。
+///
+/// 缓存：Application Support/Transcripts/<src>-<albumId>-<chapter>.json，
+/// 按 albumId+chapter（与下载记录同一 key 口径）。删下载连带删文稿。
+/// 数据备份不含文稿：文稿可由下载音频重新生成，且与本地下载绑定，
+/// 进备份只会产生无音频的孤儿文稿并撑大备份文件。
+struct TranscriptSentence: Codable, Equatable, Identifiable, Sendable {
+    let id: Int
+    let startMs: Int64
+    let endMs: Int64
+    let text: String
+}
+
+struct TranscriptDocument: Codable, Equatable, Sendable {
+    var version: Int = 1
+    let source: String
+    let albumId: Int64
+    let chapterIndex: Int
+    let chapterId: Int64
+    let chapterTitle: String
+    /// 生成引擎标识：analyzer / sfspeech（展示与排障用）。
+    let engine: String
+    let createdAt: Int64
+    let durationMs: Int64
+    let sentences: [TranscriptSentence]
+
+    var key: String {
+        ChapterDownloadManager.key(src: source, albumId: albumId,
+                                   chapterIdx: chapterIndex)
+    }
+}
+
+/// 带时间戳的文本片段（引擎输出的统一形态，逐词/逐字/逐段均可）。
+struct TimedTranscriptText: Equatable, Sendable {
+    let text: String
+    let startMs: Int64
+    let endMs: Int64
+}
+
+enum TranscriptLogic {
+    /// 当前句索引：最后一句 start <= 播放位置者（句间停顿保持上一句
+    /// 高亮）；位置在首句之前返回 nil；超过末句返回末句。二分查找。
+    static func sentenceIndex(atMs positionMs: Int64,
+                              sentences: [TranscriptSentence]) -> Int? {
+        guard let first = sentences.first, positionMs >= first.startMs else {
+            return nil
+        }
+        var lo = 0
+        var hi = sentences.count - 1
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            if sentences[mid].startMs <= positionMs {
+                lo = mid
+            } else {
+                hi = mid - 1
+            }
+        }
+        return lo
+    }
+
+    /// SFSpeech 降级分段范围：每段不超过 segmentMs（默认 50 秒，
+    /// 给单任务约 1 分钟上限留余量），末段截断到章时长。
+    static func segmentRanges(durationMs: Int64,
+                              segmentMs: Int64 = 50_000) -> [(startMs: Int64, endMs: Int64)] {
+        guard durationMs > 0, segmentMs > 0 else { return [] }
+        var ranges: [(Int64, Int64)] = []
+        var start: Int64 = 0
+        while start < durationMs {
+            let end = min(start + segmentMs, durationMs)
+            ranges.append((start, end))
+            start = end
+        }
+        return ranges
+    }
+
+    /// 把逐词/逐字时间戳拼成句：按句读标点切分，无标点长段按
+    /// 最大字数/最大时长兜底切（优先在逗号处切），避免整段挤成一句
+    /// 高亮不动。句子时间取首末字时间，单调不回退。
+    static func buildSentences(from pieces: [TimedTranscriptText],
+                               maxChars: Int = 70,
+                               maxDurationMs: Int64 = 25_000) -> [TranscriptSentence] {
+        // 展开到逐字时间（片段内按字数线性插值）。
+        var chars: [(ch: Character, start: Int64, end: Int64)] = []
+        for piece in pieces.sorted(by: { $0.startMs < $1.startMs }) {
+            let text = Array(piece.text)
+            guard !text.isEmpty else { continue }
+            let span = max(piece.endMs - piece.startMs, Int64(text.count))
+            for (i, ch) in text.enumerated() {
+                let start = piece.startMs + span * Int64(i) / Int64(text.count)
+                let end = piece.startMs + span * Int64(i + 1) / Int64(text.count)
+                chars.append((ch, start, max(end, start + 1)))
+            }
+        }
+        guard !chars.isEmpty else { return [] }
+
+        let enders: Set<Character> = ["。", "！", "？", "；", "…", "\n"]
+        let softBreaks: Set<Character> = ["，", "、", "："]
+        var sentences: [TranscriptSentence] = []
+        var start = 0
+
+        func emit(upTo endExclusive: Int) {
+            var lo = start
+            var hi = endExclusive
+            while lo < hi, chars[lo].ch.isWhitespace { lo += 1 }
+            while hi > lo, chars[hi - 1].ch.isWhitespace { hi -= 1 }
+            guard lo < hi else { return }
+            let text = String(chars[lo..<hi].map(\.ch))
+            guard !text.isEmpty else { return }
+            let startMs = max(chars[lo].start, sentences.last?.startMs ?? 0)
+            let endMs = max(chars[hi - 1].end, startMs + 100)
+            sentences.append(TranscriptSentence(
+                id: sentences.count, startMs: startMs, endMs: endMs, text: text))
+        }
+
+        var i = 0
+        while i < chars.count {
+            let length = i - start + 1
+            let duration = chars[i].end - chars[start].start
+            if enders.contains(chars[i].ch), length >= 4 {
+                emit(upTo: i + 1)
+                start = i + 1
+            } else if length >= maxChars || duration >= maxDurationMs {
+                // 兜底切分：窗口内最后一个逗号后切，找不到硬切。
+                var cut = i + 1
+                var j = i
+                while j > start + maxChars / 3 {
+                    if softBreaks.contains(chars[j].ch) {
+                        cut = j + 1
+                        break
+                    }
+                    j -= 1
+                }
+                emit(upTo: cut)
+                start = cut
+                i = cut
+                continue
+            }
+            i += 1
+        }
+        if start < chars.count { emit(upTo: chars.count) }
+        return sentences
+    }
+}
+
+/// 文稿落盘存储。目录可注入（自动测试用临时目录隔离）。
+struct TranscriptStore: Sendable {
+    let directory: URL
+
+    static var shared: TranscriptStore {
+        let base = FileManager.default.urls(
+            for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return TranscriptStore(
+            directory: base.appendingPathComponent("Transcripts", isDirectory: true))
+    }
+
+    /// key 是 src|albumId|chapterIdx；文件名只留安全字符，
+    /// 源名带斜杠等特殊字符不会拼出越界路径。
+    func fileURL(forKey key: String) -> URL {
+        let safe = key.unicodeScalars.map { scalar -> Character in
+            CharacterSet.alphanumerics.contains(scalar) || scalar == "-"
+                ? Character(scalar) : "-"
+        }
+        return directory.appendingPathComponent(String(safe) + ".json")
+    }
+
+    func load(key: String) -> TranscriptDocument? {
+        let url = fileURL(forKey: key)
+        guard let data = try? Data(contentsOf: url),
+              let doc = try? JSONDecoder().decode(TranscriptDocument.self, from: data),
+              doc.key == key, !doc.sentences.isEmpty else { return nil }
+        return doc
+    }
+
+    func save(_ document: TranscriptDocument) throws {
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(document)
+        try data.write(to: fileURL(forKey: document.key), options: .atomic)
+    }
+
+    func delete(key: String) {
+        try? FileManager.default.removeItem(at: fileURL(forKey: key))
+    }
+}
+
+@Observable
+@MainActor
+final class ChapterTranscriptManager {
+    static let shared = ChapterTranscriptManager()
+
+    enum Phase: Equatable {
+        case idle
+        /// 生成中：progress 0...1（下载排队/模型下载时为 nil 不定进度），
+        /// message 给用户看的当前步骤。
+        case generating(progress: Double?, message: String)
+        case needsPermission
+        case failed(String)
+        case ready
+    }
+
+    private struct Job {
+        let id = UUID()
+        let album: Album
+        let chapter: Chapter
+        let position: Int
+        let userInitiated: Bool
+        var key: String {
+            ChapterDownloadManager.key(src: album.source, albumId: album.albumId,
+                                       chapterIdx: chapter.index)
+        }
+    }
+
+    private let store: TranscriptStore
+    private(set) var phases: [String: Phase] = [:]
+    @ObservationIgnored private var documents: [String: TranscriptDocument] = [:]
+    /// 转写串行队列：一次只转一章（系统识别并发限制 + 不抢播放 CPU）。
+    private var queue: [Job] = []
+    private var activeJob: Job?
+    private var activeTask: Task<Void, Never>?
+    /// 在线点生成等下载的轮询任务（不占转写队列）。
+    private var waitingTasks: [String: Task<Void, Never>] = [:]
+
+    init(store: TranscriptStore = .shared) {
+        self.store = store
+    }
+
+    static func key(album: Album, chapter: Chapter) -> String {
+        ChapterDownloadManager.key(src: album.source, albumId: album.albumId,
+                                   chapterIdx: chapter.index)
+    }
+
+    func document(album: Album, chapter: Chapter) -> TranscriptDocument? {
+        let key = Self.key(album: album, chapter: chapter)
+        if let cached = documents[key] { return cached }
+        if let loaded = store.load(key: key) {
+            documents[key] = loaded
+            return loaded
+        }
+        return nil
+    }
+
+    func phase(album: Album, chapter: Chapter) -> Phase {
+        let key = Self.key(album: album, chapter: chapter)
+        if document(album: album, chapter: chapter) != nil { return .ready }
+        return phases[key] ?? .idle
+    }
+
+    /// 请求生成文稿。userInitiated=true 为播放页点「生成文稿」
+    /// （可请求权限、可触发下载）；false 为下载完成/打开播放页自动补
+    /// （只处理已下载章，未授权不弹窗）。
+    func request(album: Album, chapter: Chapter, position: Int,
+                 userInitiated: Bool) {
+        let key = Self.key(album: album, chapter: chapter)
+        if document(album: album, chapter: chapter) != nil {
+            phases[key] = .ready
+            return
+        }
+        if case .generating = phases[key] ?? .idle { return }
+        let job = Job(album: album, chapter: chapter, position: position,
+                      userInitiated: userInitiated)
+        if ChapterDownloadManager.localFileURL(
+            src: album.source, albumId: album.albumId,
+            chapterIdx: chapter.index) != nil {
+            enqueue(job)
+        } else if userInitiated {
+            // 在线章：先下载本章。下载队列受在线流闸门约束（播放中排队，
+            // 暂停/播完继续），不与当前流并发抢连接、不断流。
+            ChapterDownloadManager.shared.enqueue(
+                album: album, chapter: chapter, position: position)
+            phases[key] = .generating(
+                progress: nil,
+                message: "正在下载本章音频…在线播放时下载会排队，暂停或播完后继续")
+            waitingTasks[key]?.cancel()
+            waitingTasks[key] = Task { [weak self] in
+                await self?.waitForDownload(job)
+            }
+        } else {
+            phases[key] = .idle
+        }
+    }
+
+    /// 下载完成钩子（ChapterDownloadManager.finish 成功时调用）：
+    /// 已下载章自动生成文稿。
+    func downloadDidFinish(album: Album, chapter: Chapter, position: Int) {
+        request(album: album, chapter: chapter, position: position,
+                userInitiated: false)
+    }
+
+    /// 切章：只取消旧章「等下载」的在线生成（避免下载队列被旧需求
+    /// 占用）；已下载章的转写在后台继续，转完缓存，下次打开秒出。
+    func chapterChanged(currentKey: String?) {
+        for (key, task) in waitingTasks where key != currentKey {
+            task.cancel()
+            waitingTasks[key] = nil
+            if case .generating = phases[key] ?? .idle {
+                phases[key] = .idle
+            }
+        }
+    }
+
+    func cancel(album: Album, chapter: Chapter) {
+        cancel(key: Self.key(album: album, chapter: chapter))
+    }
+
+    func cancel(key: String) {
+        waitingTasks[key]?.cancel()
+        waitingTasks[key] = nil
+        queue.removeAll { $0.key == key }
+        if activeJob?.key == key {
+            activeTask?.cancel()
+        }
+        if case .generating = phases[key] ?? .idle {
+            phases[key] = .idle
+        }
+    }
+
+    /// 删下载连带：取消生成并删文稿缓存。
+    func deleteTranscript(key: String) {
+        cancel(key: key)
+        documents[key] = nil
+        phases[key] = nil
+        store.delete(key: key)
+    }
+
+    /// 重新生成（文稿质量不佳时）：删旧文稿后按用户主动重新走。
+    func regenerate(album: Album, chapter: Chapter, position: Int) {
+        deleteTranscript(key: Self.key(album: album, chapter: chapter))
+        request(album: album, chapter: chapter, position: position,
+                userInitiated: true)
+    }
+
+    // MARK: - 队列
+
+    private func enqueue(_ job: Job) {
+        // 取消后立刻重新生成时旧任务可能还没收尾：新任务排队等它结束，
+        // 不因同 key 被吞掉。正常重复请求已由 phase=.generating 挡住。
+        guard !queue.contains(where: { $0.key == job.key }) else { return }
+        queue.append(job)
+        phases[job.key] = .generating(
+            progress: nil,
+            message: activeJob == nil ? "正在生成文稿…" : "文稿排队生成中…")
+        processQueue()
+    }
+
+    private func processQueue() {
+        guard activeJob == nil, !queue.isEmpty else { return }
+        let job = queue.removeFirst()
+        activeJob = job
+        activeTask = Task { [weak self] in
+            await self?.run(job)
+        }
+    }
+
+    private func waitForDownload(_ job: Job) async {
+        // 轮询下载记录：完成→入转写队列；失败→报失败可重试；
+        // 记录被删→取消等待。1 秒一查，开销可忽略。
+        while !Task.isCancelled {
+            if ChapterDownloadManager.localFileURL(
+                src: job.album.source, albumId: job.album.albumId,
+                chapterIdx: job.chapter.index) != nil {
+                waitingTasks[job.key] = nil
+                enqueue(job)
+                return
+            }
+            let record = ChapterDownloadManager.shared.record(
+                src: job.album.source, albumId: job.album.albumId,
+                chapterIdx: job.chapter.index)
+            guard let record else {
+                waitingTasks[job.key] = nil
+                phases[job.key] = .idle
+                return
+            }
+            switch record.state {
+            case .failed:
+                waitingTasks[job.key] = nil
+                phases[job.key] = .failed(
+                    record.errorMessage ?? "本章下载失败，文稿生成已停，可重试")
+                return
+            case .downloading:
+                phases[job.key] = .generating(
+                    progress: record.progress * 0.5,
+                    message: "正在下载本章音频…")
+            case .pending:
+                phases[job.key] = .generating(
+                    progress: nil,
+                    message: "下载排队中…在线播放时不抢流量，暂停或播完后继续")
+            case .done:
+                break // 文件索引稍后可见，下一轮命中 localFileURL
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+    }
+
+    private func run(_ job: Job) async {
+        let key = job.key
+        defer {
+            if activeJob?.id == job.id {
+                activeJob = nil
+                activeTask = nil
+            }
+            processQueue()
+        }
+        do {
+            try await ensureAuthorized(userInitiated: job.userInitiated)
+            guard let fileURL = ChapterDownloadManager.localFileURL(
+                src: job.album.source, albumId: job.album.albumId,
+                chapterIdx: job.chapter.index) else {
+                throw TranscriptError.message("本章音频文件不存在，请重新下载后再生成文稿")
+            }
+            phases[key] = .generating(progress: 0, message: "正在生成文稿…")
+            let result = try await TranscriptEngine.transcribe(
+                fileURL: fileURL
+            ) { [weak self] progress, message in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeJob?.id == job.id else { return }
+                    self.phases[key] = .generating(
+                        progress: progress, message: message)
+                }
+            }
+            try Task.checkCancellation()
+            let document = TranscriptDocument(
+                source: job.album.source, albumId: job.album.albumId,
+                chapterIndex: job.chapter.index, chapterId: job.chapter.chapterId,
+                chapterTitle: job.chapter.title, engine: result.engine,
+                createdAt: Int64(Date().timeIntervalSince1970 * 1000),
+                durationMs: result.durationMs, sentences: result.sentences)
+            try store.save(document)
+            documents[key] = document
+            if !queue.contains(where: { $0.key == key }) {
+                phases[key] = .ready
+            }
+        } catch is CancellationError {
+            if !queue.contains(where: { $0.key == key }),
+               case .generating = phases[key] ?? .idle {
+                phases[key] = .idle
+            }
+        } catch TranscriptError.needsPermission {
+            if !queue.contains(where: { $0.key == key }) {
+                phases[key] = .needsPermission
+            }
+        } catch {
+            if !queue.contains(where: { $0.key == key }) {
+                phases[key] = .failed(
+                    (error as? TranscriptError)?.userMessage
+                        ?? "文稿生成失败，播放不受影响，可重试")
+            }
+        }
+    }
+
+    private func ensureAuthorized(userInitiated: Bool) async throws {
+        switch SFSpeechRecognizer.authorizationStatus() {
+        case .authorized:
+            return
+        case .notDetermined where userInitiated:
+            let status = await withCheckedContinuation { continuation in
+                SFSpeechRecognizer.requestAuthorization { status in
+                    continuation.resume(returning: status)
+                }
+            }
+            if status != .authorized { throw TranscriptError.needsPermission }
+        default:
+            // 自动生成不弹窗：等用户点「生成文稿」再请求/去设置开启。
+            throw TranscriptError.needsPermission
+        }
+    }
+}
+
+enum TranscriptError: Error {
+    case needsPermission
+    case message(String)
+    case unavailable
+
+    var userMessage: String {
+        switch self {
+        case .needsPermission:
+            return "未获得语音识别权限，可在系统设置中开启后重试"
+        case .message(let text):
+            return text
+        case .unavailable:
+            return "当前设备暂不支持中文语音识别"
+        }
+    }
+}
+
+/// 整章转写引擎（非主线程执行，不阻塞播放）。
+enum TranscriptEngine {
+    struct Result {
+        let sentences: [TranscriptSentence]
+        let engine: String
+        let durationMs: Int64
+    }
+
+    typealias Progress = @Sendable (Double?, String) -> Void
+
+    static func transcribe(fileURL: URL,
+                           progress: @escaping Progress) async throws -> Result {
+        let asset = AVURLAsset(url: fileURL)
+        let duration = try await asset.load(.duration)
+        let durationMs = duration.seconds.isFinite
+            ? Int64(duration.seconds * 1000) : 0
+        guard durationMs > 0 else {
+            throw TranscriptError.message("本章音频时长读取失败，无法生成文稿")
+        }
+
+        if #available(iOS 26.0, *) {
+            do {
+                let pieces = try await transcribeWithAnalyzer(
+                    fileURL: fileURL, durationMs: durationMs, progress: progress)
+                let sentences = TranscriptLogic.buildSentences(from: pieces)
+                if !sentences.isEmpty {
+                    return Result(sentences: sentences, engine: "analyzer",
+                                  durationMs: durationMs)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Analyzer 不可用/模型失败/文件格式读不了：降级 SFSpeech，
+                // 不让文稿功能在容器/旧系统上整体不可用。
+                progress(nil, "新识别引擎不可用，改用基础识别生成文稿…")
+            }
+        }
+        let pieces = try await transcribeWithSFSpeech(
+            asset: asset, fileURL: fileURL, durationMs: durationMs,
+            progress: progress)
+        let sentences = TranscriptLogic.buildSentences(from: pieces)
+        guard !sentences.isEmpty else {
+            throw TranscriptError.message("没有识别到文字，文稿生成失败，可重试")
+        }
+        return Result(sentences: sentences, engine: "sfspeech",
+                      durationMs: durationMs)
+    }
+
+    // MARK: - SpeechAnalyzer（iOS 26 首选）
+
+    @available(iOS 26.0, *)
+    private static func transcribeWithAnalyzer(
+        fileURL: URL, durationMs: Int64,
+        progress: @escaping Progress) async throws -> [TimedTranscriptText] {
+        guard SpeechTranscriber.isAvailable,
+              let locale = await SpeechTranscriber.supportedLocale(
+                  equivalentTo: Locale(identifier: "zh-CN")) else {
+            throw TranscriptError.unavailable
+        }
+        // 文件转写：不 volatile、要逐词时间戳（高亮/点句跳转靠它）。
+        let transcriber = SpeechTranscriber(
+            locale: locale, transcriptionOptions: [], reportingOptions: [],
+            attributeOptions: [.audioTimeRange])
+        let installed = await SpeechTranscriber.installedLocales.contains {
+            $0.identifier(.bcp47) == locale.identifier(.bcp47)
+        }
+        if !installed {
+            progress(nil, "正在下载文稿识别模型…")
+            if let request = try await AssetInventory.assetInstallationRequest(
+                supporting: [transcriber]) {
+                try await request.downloadAndInstall()
+            }
+        }
+        try Task.checkCancellation()
+        let analyzer = SpeechAnalyzer(modules: [transcriber])
+        let audioFile = try AVAudioFile(forReading: fileURL)
+        let box = TimedTextBox()
+        let reader = Task {
+            for try await result in transcriber.results where result.isFinal {
+                box.append(Self.pieces(from: result))
+                let endMs = result.range.end.seconds.isFinite
+                    ? Int64(result.range.end.seconds * 1000) : 0
+                if durationMs > 0, endMs > 0 {
+                    progress(min(0.99, Double(endMs) / Double(durationMs)),
+                             "正在生成文稿…")
+                }
+            }
+        }
+        do {
+            try await withTaskCancellationHandler {
+                if let lastSample = try await analyzer.analyzeSequence(from: audioFile) {
+                    try await analyzer.finalizeAndFinish(through: lastSample)
+                } else {
+                    await analyzer.cancelAndFinishNow()
+                }
+                try await reader.value
+            } onCancel: {
+                reader.cancel()
+                Task { await analyzer.cancelAndFinishNow() }
+            }
+        } catch {
+            reader.cancel()
+            if Task.isCancelled { throw CancellationError() }
+            throw error
+        }
+        return box.all
+    }
+
+    @available(iOS 26.0, *)
+    private static func pieces(
+        from result: SpeechTranscriber.Result) -> [TimedTranscriptText] {
+        var pieces: [TimedTranscriptText] = []
+        for run in result.text.runs {
+            let text = String(result.text[run.range].characters)
+            guard !text.isEmpty else { continue }
+            if let range = run.audioTimeRange,
+               range.start.seconds.isFinite, range.end.seconds.isFinite {
+                pieces.append(TimedTranscriptText(
+                    text: text,
+                    startMs: Int64(range.start.seconds * 1000),
+                    endMs: Int64(range.end.seconds * 1000)))
+            } else if result.range.start.seconds.isFinite,
+                      result.range.end.seconds.isFinite {
+                // 无逐词时间戳的 run 用整段范围兜底（切句时线性插值）。
+                pieces.append(TimedTranscriptText(
+                    text: text,
+                    startMs: Int64(result.range.start.seconds * 1000),
+                    endMs: Int64(result.range.end.seconds * 1000)))
+            }
+        }
+        if pieces.isEmpty {
+            let text = String(result.text.characters)
+            if !text.isEmpty, result.range.start.seconds.isFinite {
+                pieces.append(TimedTranscriptText(
+                    text: text,
+                    startMs: Int64(result.range.start.seconds * 1000),
+                    endMs: Int64(max(result.range.end.seconds,
+                                     result.range.start.seconds) * 1000)))
+            }
+        }
+        return pieces
+    }
+
+    // MARK: - SFSpeech 降级（50 秒分段）
+
+    private static func transcribeWithSFSpeech(
+        asset: AVURLAsset, fileURL: URL, durationMs: Int64,
+        progress: @escaping Progress) async throws -> [TimedTranscriptText] {
+        guard let recognizer = SFSpeechRecognizer(
+            locale: Locale(identifier: "zh-CN")), recognizer.isAvailable else {
+            throw TranscriptError.unavailable
+        }
+        let ranges = TranscriptLogic.segmentRanges(durationMs: durationMs)
+        var pieces: [TimedTranscriptText] = []
+        var failedSegments = 0
+        for (index, range) in ranges.enumerated() {
+            try Task.checkCancellation()
+            progress(Double(index) / Double(max(ranges.count, 1)),
+                     "正在生成文稿…（基础识别 \(index + 1)/\(ranges.count) 段）")
+            var segmentPieces: [TimedTranscriptText]?
+            for _ in 0..<2 where segmentPieces == nil {
+                do {
+                    segmentPieces = try await recognizeSegment(
+                        asset: asset, fileURL: fileURL, range: range,
+                        recognizer: recognizer)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    segmentPieces = nil // 重试一次，仍失败跳过该段
+                }
+            }
+            if let segmentPieces {
+                pieces.append(contentsOf: segmentPieces)
+            } else {
+                failedSegments += 1
+            }
+        }
+        if pieces.isEmpty, failedSegments > 0 {
+            throw TranscriptError.message("基础识别失败，文稿生成未完成，可重试")
+        }
+        return pieces
+    }
+
+    /// 单段识别：导出 50 秒临时音频 → SFSpeechURLRecognitionRequest。
+    /// 整章不超过一段时直接识别原文件，省一次导出。
+    private static func recognizeSegment(
+        asset: AVURLAsset, fileURL: URL,
+        range: (startMs: Int64, endMs: Int64),
+        recognizer: SFSpeechRecognizer) async throws -> [TimedTranscriptText] {
+        let isWholeFile = range.startMs == 0
+            && range.endMs - range.startMs <= 50_000
+        var segmentURL = fileURL
+        var tempURL: URL?
+        if !isWholeFile {
+            tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("juting-transcript-\(UUID().uuidString).m4a")
+            try await exportSegment(asset: asset, range: range, to: tempURL!)
+            segmentURL = tempURL!
+        }
+        defer {
+            if let tempURL { try? FileManager.default.removeItem(at: tempURL) }
+        }
+        let segments = try await recognizeFile(
+            url: segmentURL, recognizer: recognizer)
+        return segments.map {
+            TimedTranscriptText(
+                text: $0.text,
+                startMs: range.startMs + $0.startMs,
+                endMs: range.startMs + $0.endMs)
+        }
+    }
+
+    private static func exportSegment(
+        asset: AVURLAsset, range: (startMs: Int64, endMs: Int64),
+        to outputURL: URL) async throws {
+        guard let session = AVAssetExportSession(
+            asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
+            throw TranscriptError.message("本章音频格式不支持分段识别")
+        }
+        session.outputURL = outputURL
+        session.outputFileType = .m4a
+        session.timeRange = CMTimeRange(
+            start: CMTime(seconds: Double(range.startMs) / 1000,
+                          preferredTimescale: 1000),
+            duration: CMTime(seconds: Double(range.endMs - range.startMs) / 1000,
+                             preferredTimescale: 1000))
+        await withCheckedContinuation { continuation in
+            session.exportAsynchronously {
+                continuation.resume()
+            }
+        }
+        try Task.checkCancellation()
+        guard session.status == .completed else {
+            throw TranscriptError.message("本章音频分段失败")
+        }
+    }
+
+    /// 文件识别一段。partial 结果观察：长静音会让识别上下文重置、
+    /// 新结果不再含前文——检测到时间回退就把已攒片段提交拼接，
+    /// 只认 final 会丢掉静音前的内容。超时兜底防任务永不回调挂死。
+    private static func recognizeFile(
+        url: URL, recognizer: SFSpeechRecognizer) async throws -> [TimedTranscriptText] {
+        let request = SFSpeechURLRecognitionRequest(url: url)
+        request.shouldReportPartialResults = true
+        request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+        request.taskHint = .unspecified
+        request.addsPunctuation = true
+        let box = SegmentRecognitionBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                box.start(continuation: continuation)
+                let task = recognizer.recognitionTask(with: request) { result, error in
+                    box.handle(result: result, error: error)
+                }
+                box.attach(task: task)
+                let timeout = DispatchWorkItem { box.timeout() }
+                box.attach(timeout: timeout)
+                DispatchQueue.global(qos: .utility)
+                    .asyncAfter(deadline: .now() + 150, execute: timeout)
+            }
+        } onCancel: {
+            box.cancel()
+        }
+    }
+}
+
+/// Analyzer 结果收集（reader 任务写、主流程读，锁保护）。
+private final class TimedTextBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pieces: [TimedTranscriptText] = []
+
+    func append(_ new: [TimedTranscriptText]) {
+        lock.lock()
+        pieces.append(contentsOf: new)
+        lock.unlock()
+    }
+
+    var all: [TimedTranscriptText] {
+        lock.lock()
+        defer { lock.unlock() }
+        return pieces
+    }
+}
+
+/// SFSpeech 单段识别状态机：continuation 只 resume 一次，
+/// partial 重置拼接、final/错误/超时/取消统一收口。
+private final class SegmentRecognitionBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<[TimedTranscriptText], Error>?
+    private var task: SFSpeechRecognitionTask?
+    private var timeoutWork: DispatchWorkItem?
+    private var committed: [TimedTranscriptText] = []
+    private var current: [TimedTranscriptText] = []
+    private var finished = false
+
+    func start(continuation: CheckedContinuation<[TimedTranscriptText], Error>) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    func attach(task: SFSpeechRecognitionTask) {
+        lock.lock()
+        self.task = task
+        let alreadyFinished = finished
+        lock.unlock()
+        if alreadyFinished { task.cancel() }
+    }
+
+    func attach(timeout: DispatchWorkItem) {
+        lock.lock()
+        timeoutWork = timeout
+        lock.unlock()
+    }
+
+    func handle(result: SFSpeechRecognitionResult?, error: Error?) {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        if let result {
+            let segments = result.bestTranscription.segments.map {
+                TimedTranscriptText(
+                    text: $0.substring,
+                    startMs: Int64($0.timestamp * 1000),
+                    endMs: Int64(($0.timestamp + $0.duration) * 1000))
+            }.filter { !$0.text.isEmpty }
+            // 上下文重置：新结果时间明显回退到已攒片段之前，
+            // 先提交旧片段再开始新一轮，避免静音前内容被覆盖丢失。
+            if let first = segments.first, let last = current.last,
+               first.startMs < last.endMs - 1000 {
+                committed.append(contentsOf: current)
+                current = []
+            }
+            if !segments.isEmpty { current = segments }
+            if result.isFinal {
+                let all = committed + current
+                lock.unlock()
+                finish(.success(all))
+                return
+            }
+            lock.unlock()
+            return
+        }
+        let all = committed + current
+        lock.unlock()
+        if !all.isEmpty {
+            finish(.success(all))
+        } else {
+            finish(.failure(error ?? TranscriptError.unavailable))
+        }
+    }
+
+    func timeout() {
+        lock.lock()
+        let all = committed + current
+        lock.unlock()
+        if !all.isEmpty {
+            finish(.success(all))
+        } else {
+            finish(.failure(TranscriptError.message("基础识别超时")))
+        }
+    }
+
+    func cancel() {
+        finish(.failure(CancellationError()))
+    }
+
+    private func finish(_ result: Result<[TimedTranscriptText], Error>) {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        finished = true
+        let continuation = self.continuation
+        self.continuation = nil
+        let task = self.task
+        self.task = nil
+        timeoutWork?.cancel()
+        timeoutWork = nil
+        lock.unlock()
+        task?.cancel()
+        continuation?.resume(with: result)
+    }
+}
