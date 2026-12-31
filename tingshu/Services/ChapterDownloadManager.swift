@@ -33,6 +33,8 @@ final class ChapterDownloadManager {
     }
 
     private(set) var records: [Record] = []
+    /// 记录持久化/删文件等非单章错误，DownloadsScreen 顶部可见（不再 try? 静默吞）。
+    private(set) var operationError: String?
     private var repository: PlaybackRepository?
     private var activeTask: URLSessionDownloadTask?
     private var activeId: String?
@@ -75,8 +77,7 @@ final class ChapterDownloadManager {
         indexLock.lock()
         let rel = doneIndex[key(src: src, albumId: albumId, chapterIdx: chapterIdx)]
         indexLock.unlock()
-        guard let rel else { return nil }
-        let url = documentsDirectory.appendingPathComponent(rel)
+        guard let rel, let url = validatedFileURL(relativePath: rel) else { return nil }
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
@@ -96,8 +97,15 @@ final class ChapterDownloadManager {
         }
         // 入队即建书名文件夹：文件 App 里立刻能找到橘听/书名位置，
         // 不必等首章下载完成文件夹才出现（用户反馈找不到）。
-        try? FileManager.default.createDirectory(
-            at: Self.bookFolder(album: album), withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(
+                at: Self.bookFolder(album: album), withIntermediateDirectories: true)
+        } catch {
+            if let i = records.firstIndex(where: { $0.id == id }) {
+                records[i].state = .failed
+                records[i].errorMessage = "创建下载文件夹失败，请重试"
+            }
+        }
         saveRecords()
         processNext()
     }
@@ -125,21 +133,36 @@ final class ChapterDownloadManager {
             activeId = nil
             activeToken = nil
         }
+        delegate?.invalidate(id: id) // 旧回调迟到也不得再落盘/误伤重下记录
         guard let i = records.firstIndex(where: { $0.id == id }) else { return }
-        if let rel = records[i].relativePath {
-            let url = Self.documentsDirectory.appendingPathComponent(rel)
-            try? FileManager.default.removeItem(at: url)
-            // 文件夹空了顺手删掉，文件 App 里不留空壳
-            let folder = url.deletingLastPathComponent()
-            if let contents = try? FileManager.default.contentsOfDirectory(atPath: folder.path),
-               contents.isEmpty {
-                try? FileManager.default.removeItem(at: folder)
+        if let rel = records[i].relativePath,
+           let url = Self.validatedFileURL(relativePath: rel),
+           FileManager.default.fileExists(atPath: url.path) {
+            do {
+                try FileManager.default.removeItem(at: url)
+            } catch {
+                operationError = "删除下载文件失败，请重试"
+                processNext() // 刚取消的活跃任务不堵队列
+                return // 文件没删掉就保留记录，不假装已删
             }
+            Self.removeFolderIfEmpty(url.deletingLastPathComponent())
         }
+        if operationError == "删除下载文件失败，请重试" { operationError = nil }
         records.remove(at: i)
         rebuildIndex()
         saveRecords()
         processNext()
+    }
+
+    /// 空目录清理 best-effort：失败不影响主流程，文件 App 里至多留个空壳。
+    nonisolated private static func removeFolderIfEmpty(_ folder: URL) {
+        // 只清 Documents 的直接子目录，绝不误删 Documents 本身或外部路径
+        guard folder.deletingLastPathComponent().standardizedFileURL.path
+                == documentsDirectory.standardizedFileURL.path else { return }
+        if let contents = try? FileManager.default.contentsOfDirectory(atPath: folder.path),
+           contents.isEmpty {
+            try? FileManager.default.removeItem(at: folder)
+        }
     }
 
     /// 批量删除：正在下载的先取消任务，文件与记录一并删，
@@ -152,23 +175,29 @@ final class ChapterDownloadManager {
             self.activeId = nil
             activeToken = nil
         }
+        for id in ids { delegate?.invalidate(id: id) }
         var folders: Set<URL> = []
+        var failedIds: Set<String> = []
         for record in records where ids.contains(record.id) {
-            if let rel = record.relativePath {
-                let url = Self.documentsDirectory.appendingPathComponent(rel)
-                try? FileManager.default.removeItem(at: url)
+            if let rel = record.relativePath,
+               let url = Self.validatedFileURL(relativePath: rel) {
+                if FileManager.default.fileExists(atPath: url.path) {
+                    do {
+                        try FileManager.default.removeItem(at: url)
+                    } catch {
+                        failedIds.insert(record.id) // 删不掉的保留记录
+                        continue
+                    }
+                }
                 folders.insert(url.deletingLastPathComponent())
             } else {
                 folders.insert(Self.bookFolder(album: record.album))
             }
         }
-        records.removeAll { ids.contains($0.id) }
-        for folder in folders {
-            if let contents = try? FileManager.default.contentsOfDirectory(atPath: folder.path),
-               contents.isEmpty {
-                try? FileManager.default.removeItem(at: folder)
-            }
-        }
+        operationError = failedIds.isEmpty
+            ? nil : "有 \(failedIds.count) 章文件删除失败，请重试"
+        records.removeAll { ids.contains($0.id) && !failedIds.contains($0.id) }
+        for folder in folders { Self.removeFolderIfEmpty(folder) }
         rebuildIndex()
         saveRecords()
         processNext()
@@ -196,10 +225,15 @@ final class ChapterDownloadManager {
                 guard activeId == record.id, activeToken == token else { return } // 已被删除/重下
                 let task = session.downloadTask(with: url)
                 activeTask = task
-                delegate?.register(taskIdentifier: task.taskIdentifier, id: record.id, token: token)
+                // 注册时传记录快照：完成回调在 URLSession 线程同步算目标路径并落盘，
+                // 不再 semaphore 等 MainActor（主线程忙时可能长时间阻塞回调线程）。
+                delegate?.register(taskIdentifier: task.taskIdentifier, id: record.id,
+                                   token: token, album: record.album,
+                                   position: record.position,
+                                   chapterTitle: record.chapterTitle)
                 task.resume()
             } catch {
-                finish(id: record.id, token: token, error: error)
+                finish(id: record.id, token: token, errorMessage: "下载失败，请重试")
             }
         }
     }
@@ -213,9 +247,19 @@ final class ChapterDownloadManager {
         records[i].progress = fraction
     }
 
-    fileprivate func finish(id: String, token: UUID, fileURL: URL? = nil, error: Error? = nil) {
+    fileprivate func finish(id: String, token: UUID, fileURL: URL? = nil,
+                            errorMessage: String? = nil) {
         // 旧 attempt 的迟到回调（删后立刻重下同章）不得误伤新记录
-        guard activeToken == token else { return }
+        guard activeToken == token else {
+            // 回调线程已落盘但记录已被删/重下：清掉孤儿文件，
+            // 除非新记录已完成且正用同一路径。
+            if let fileURL, let rel = Self.relativePath(of: fileURL),
+               !records.contains(where: { $0.state == .done && $0.relativePath == rel }) {
+                try? FileManager.default.removeItem(at: fileURL)
+                Self.removeFolderIfEmpty(fileURL.deletingLastPathComponent())
+            }
+            return
+        }
         if activeId == id {
             activeTask = nil
             activeId = nil
@@ -225,32 +269,30 @@ final class ChapterDownloadManager {
             processNext()
             return
         }
-        if let fileURL {
+        if let fileURL, let rel = Self.relativePath(of: fileURL) {
             records[i].state = .done
             records[i].progress = 1
-            records[i].relativePath = Self.relativePath(of: fileURL)
+            records[i].relativePath = rel
             records[i].fileSize = (try? FileManager.default
                 .attributesOfItem(atPath: fileURL.path)[.size] as? Int64) ?? 0
             records[i].errorMessage = nil
         } else {
             // 用户主动删除触发的取消不算失败（记录已不在上面就返回了）
             records[i].state = .failed
-            records[i].errorMessage = "下载失败，请重试"
+            records[i].errorMessage = errorMessage ?? "保存下载文件失败，请重试"
         }
         rebuildIndex()
         saveRecords()
         processNext()
     }
 
-    /// delegate 在临时文件被回收前同步调用：把文件挪到 Documents 目标位置。
-    fileprivate func destinationURL(for id: String, token: UUID, suggestedExtension ext: String) -> URL? {
-        guard activeId == id, activeToken == token,
-              let record = records.first(where: { $0.id == id }) else { return nil }
-        let folder = Self.bookFolder(album: record.album)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let name = String(format: "第%03d集 %@", record.position + 1,
-                          Self.sanitized(record.chapterTitle))
-        return folder.appendingPathComponent(name).appendingPathExtension(ext)
+    /// 目标路径纯函数：只依赖注册时快照，任意线程可算，不碰 MainActor 状态。
+    nonisolated static func destinationURL(album: Album, position: Int,
+                                           chapterTitle: String,
+                                           suggestedExtension ext: String) -> URL {
+        let name = String(format: "第%03d集 %@", position + 1, sanitized(chapterTitle))
+        return bookFolder(album: album)
+            .appendingPathComponent(name).appendingPathExtension(ext)
     }
 
     // MARK: - 持久化
@@ -265,49 +307,109 @@ final class ChapterDownloadManager {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
 
-    private static var recordsFileURL: URL {
+    private static func recordsFileURL() throws -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory,
                                             in: .userDomainMask)[0]
-        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         return base.appendingPathComponent("juting-downloads.json")
     }
 
     private func loadRecords() {
-        guard let data = try? Data(contentsOf: Self.recordsFileURL),
-              let decoded = try? JSONDecoder().decode([Record].self, from: data) else { return }
+        let url: URL
+        do {
+            url = try Self.recordsFileURL()
+        } catch {
+            operationError = "下载记录目录创建失败"
+            return
+        }
+        guard FileManager.default.fileExists(atPath: url.path) else { return } // 首次启动无记录
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode([Record].self, from: data) else {
+            operationError = "下载记录读取失败，已下载文件不受影响"
+            return
+        }
         // 上次退出时未完成的回到待下载/失败态，不假装在下
         records = decoded.map { r in
             var r = r
             if r.state == .downloading { r.state = .pending; r.progress = 0 }
-            if r.state == .done, let rel = r.relativePath,
-               !FileManager.default.fileExists(
-                   atPath: Self.documentsDirectory.appendingPathComponent(rel).path) {
-                r.state = .failed
-                r.errorMessage = "文件已不存在，请重新下载"
+            if let rel = r.relativePath {
+                if let valid = Self.validatedRelativePath(rel) {
+                    r.relativePath = valid
+                } else {
+                    // 路径越界/损坏的记录不信任：清路径，已完成态降为失败待重下
+                    r.relativePath = nil
+                    if r.state == .done {
+                        r.state = .failed
+                        r.errorMessage = "下载记录路径异常，请重新下载"
+                    }
+                }
+            }
+            if r.state == .done {
+                let exists = r.relativePath
+                    .flatMap { Self.validatedFileURL(relativePath: $0) }
+                    .map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+                if !exists {
+                    r.state = .failed
+                    r.errorMessage = "文件已不存在，请重新下载"
+                }
             }
             return r
         }
     }
 
     private func saveRecords() {
-        guard let data = try? JSONEncoder().encode(records) else { return }
-        try? data.write(to: Self.recordsFileURL, options: .atomic)
+        do {
+            let data = try JSONEncoder().encode(records)
+            try data.write(to: Self.recordsFileURL(), options: .atomic)
+            if operationError == "下载记录保存失败，重启后可能丢失" {
+                operationError = nil
+            }
+        } catch {
+            operationError = "下载记录保存失败，重启后可能丢失"
+        }
     }
 
     private func rebuildIndex() {
         var index: [String: String] = [:]
         for r in records where r.state == .done {
-            if let rel = r.relativePath { index[r.id] = rel }
+            if let rel = r.relativePath,
+               let valid = Self.validatedRelativePath(rel) { index[r.id] = valid }
         }
         Self.indexLock.lock()
         Self.doneIndex = index
         Self.indexLock.unlock()
     }
 
-    private static func relativePath(of url: URL) -> String {
-        let base = documentsDirectory.path
-        return url.path.hasPrefix(base + "/")
-            ? String(url.path.dropFirst(base.count + 1)) : url.lastPathComponent
+    /// Documents 内文件的相对路径；不在 Documents 内返回 nil（不兜底猜文件名）。
+    nonisolated private static func relativePath(of url: URL) -> String? {
+        let base = documentsDirectory.standardizedFileURL.path
+        let path = url.standardizedFileURL.path
+        guard path.hasPrefix(base + "/") else { return nil }
+        return validatedRelativePath(String(path.dropFirst(base.count + 1)))
+    }
+
+    /// relativePath 边界校验：拒绝空、绝对路径、.. 越界；标准化后必须仍在
+    /// Documents 内。记录文件被篡改/损坏时不让播放、删除触碰沙盒外路径。
+    nonisolated static func validatedRelativePath(_ rel: String) -> String? {
+        let trimmed = rel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("/") else { return nil }
+        let components = trimmed.split(separator: "/", omittingEmptySubsequences: true)
+            .map(String.init)
+        guard !components.isEmpty,
+              !components.contains(".."),
+              !components.contains(where: { $0.contains("\\") }) else { return nil }
+        let normalized = components.filter { $0 != "." }.joined(separator: "/")
+        guard !normalized.isEmpty else { return nil }
+        let url = documentsDirectory.appendingPathComponent(normalized).standardizedFileURL
+        let base = documentsDirectory.standardizedFileURL.path
+        guard url.path.hasPrefix(base + "/") else { return nil }
+        return normalized
+    }
+
+    nonisolated static func validatedFileURL(relativePath rel: String) -> URL? {
+        validatedRelativePath(rel).map {
+            documentsDirectory.appendingPathComponent($0)
+        }
     }
 
     nonisolated static func sanitized(_ name: String) -> String {
@@ -325,7 +427,15 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
     private weak var manager: ChapterDownloadManager?
     private let pinning = PinningURLSessionDelegate()
     private let lock = NSLock()
-    private var idByTask: [Int: (id: String, token: UUID)] = [:]
+    /// 注册表含记录快照：完成回调无需回 MainActor 即可算目标路径。
+    private struct Entry {
+        let id: String
+        let token: UUID
+        let album: Album
+        let position: Int
+        let chapterTitle: String
+    }
+    private var entryByTask: [Int: Entry] = [:]
 
     init(manager: ChapterDownloadManager) {
         self.manager = manager
@@ -338,23 +448,34 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
         pinning.urlSession(session, didReceive: challenge, completionHandler: completionHandler)
     }
 
-    func register(taskIdentifier: Int, id: String, token: UUID) {
-        lock.lock(); idByTask[taskIdentifier] = (id, token); lock.unlock()
+    func register(taskIdentifier: Int, id: String, token: UUID,
+                  album: Album, position: Int, chapterTitle: String) {
+        lock.lock()
+        entryByTask[taskIdentifier] = Entry(id: id, token: token, album: album,
+                                            position: position, chapterTitle: chapterTitle)
+        lock.unlock()
     }
 
-    private func recordId(for task: URLSessionTask) -> (id: String, token: UUID)? {
+    /// 删除记录时注销其任务：迟到回调查不到注册直接丢弃，不落盘、不误伤重下。
+    func invalidate(id: String) {
+        lock.lock()
+        entryByTask = entryByTask.filter { $0.value.id != id }
+        lock.unlock()
+    }
+
+    private func entry(for task: URLSessionTask) -> Entry? {
         lock.lock(); defer { lock.unlock() }
-        return idByTask[task.taskIdentifier]
+        return entryByTask[task.taskIdentifier]
     }
 
     private func unregister(_ task: URLSessionTask) {
-        lock.lock(); idByTask.removeValue(forKey: task.taskIdentifier); lock.unlock()
+        lock.lock(); entryByTask.removeValue(forKey: task.taskIdentifier); lock.unlock()
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
-        guard totalBytesExpectedToWrite > 0, let entry = recordId(for: downloadTask) else { return }
+        guard totalBytesExpectedToWrite > 0, let entry = entry(for: downloadTask) else { return }
         let fraction = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
         Task { @MainActor [weak manager] in
             manager?.updateProgress(id: entry.id, token: entry.token, fraction: fraction)
@@ -363,54 +484,62 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
-        guard let entry = recordId(for: downloadTask) else { return }
+        guard let entry = entry(for: downloadTask) else { return }
         unregister(downloadTask)
         let id = entry.id, token = entry.token
         // HTTP 错误页不能当音频落盘标已下载
         if let http = downloadTask.response as? HTTPURLResponse,
            !(200..<300).contains(http.statusCode) {
             Task { @MainActor [weak manager] in
-                manager?.finish(id: id, token: token, error: URLError(.badServerResponse))
+                manager?.finish(id: id, token: token,
+                                errorMessage: "下载失败（服务器 \(http.statusCode)），请重试")
             }
             return
         }
         let fileSize = (try? FileManager.default.attributesOfItem(atPath: location.path)[.size] as? Int64) ?? 0
         guard fileSize > 0 else {
             Task { @MainActor [weak manager] in
-                manager?.finish(id: id, token: token, error: URLError(.zeroByteResource))
+                manager?.finish(id: id, token: token,
+                                errorMessage: "下载文件为空，请重试")
             }
             return
         }
-        // 必须在回调返回前同步挪走临时文件
+        // 必须在回调返回前同步挪走临时文件（返回后系统回收）。
+        // 目标路径由注册快照纯函数计算，建目录+move 全在本回调线程完成，
+        // 不等待 MainActor；记录状态更新再异步回主线程，token 防旧回调。
         let ext = Self.audioExtension(from: downloadTask.response?.url)
+        let dest = ChapterDownloadManager.destinationURL(
+            album: entry.album, position: entry.position,
+            chapterTitle: entry.chapterTitle, suggestedExtension: ext)
         var moved: URL?
-        var failure: Error?
-        let semaphore = DispatchSemaphore(value: 0)
-        Task { @MainActor [weak manager] in
-            defer { semaphore.signal() }
-            guard let manager,
-                  let dest = manager.destinationURL(for: id, token: token, suggestedExtension: ext)
-            else { return }
-            do {
-                try? FileManager.default.removeItem(at: dest)
-                try FileManager.default.moveItem(at: location, to: dest)
-                moved = dest
-            } catch {
-                failure = error
+        var errorMessage: String?
+        do {
+            try FileManager.default.createDirectory(
+                at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if FileManager.default.fileExists(atPath: dest.path) {
+                try FileManager.default.removeItem(at: dest)
             }
+            try FileManager.default.moveItem(at: location, to: dest)
+            moved = dest
+        } catch {
+            errorMessage = "保存下载文件失败，请重试"
         }
-        semaphore.wait()
         Task { @MainActor [weak manager] in
-            manager?.finish(id: id, token: token, fileURL: moved, error: failure)
+            manager?.finish(id: id, token: token, fileURL: moved,
+                            errorMessage: errorMessage)
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     didCompleteWithError error: Error?) {
-        guard let error, let entry = recordId(for: task) else { return }
+        guard let error, let entry = entry(for: task) else { return }
         unregister(task)
+        // 用户删除触发的取消：记录已删且注册已 invalidate，通常走不到这里；
+        // 走到也由 finish 的 token 校验兜底。
+        let message = (error as? URLError)?.code == .cancelled
+            ? "下载已取消，请重试" : "下载失败，请重试"
         Task { @MainActor [weak manager] in
-            manager?.finish(id: entry.id, token: entry.token, error: error)
+            manager?.finish(id: entry.id, token: entry.token, errorMessage: message)
         }
     }
 

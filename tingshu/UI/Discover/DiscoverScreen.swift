@@ -175,11 +175,10 @@ struct DiscoverScreen: View {
                     openedOrder = Dictionary(uniqueKeysWithValues: visible.enumerated().map { ($0.element.id, $0.offset) })
                 }
             }
-            // 搜索页保留原生顶栏（照橘读），.searchable 才有完整挂载环境；
-            // 发现页继续隐藏顶栏。
+            // 搜索页保留原生顶栏小标题（照橘读），.searchable 才有完整挂载环境；
+            // 发现页左上角大标题（照橘读书架），下方接 segmented/分类胶囊。
             .navigationTitle(mode == .search ? "搜索" : "发现")
-            .navigationBarTitleDisplayMode(mode == .search ? .inline : .large)
-            .toolbar(mode == .discover ? .hidden : .visible, for: .navigationBar)
+            .tabTitleDisplayMode(large: mode != .search)
             .onAppear {
                 history = historyStore.all
                 if mode == .search {
@@ -620,7 +619,8 @@ struct DiscoverScreen: View {
             // 换分段时二级条回到最左
             .id(selectedGroupId)
         }
-        .padding(.vertical, 6)
+        .padding(.top, 2)
+        .padding(.bottom, 8)
     }
 
     private func categoryChip(_ cat: DiscoverCategory) -> some View {

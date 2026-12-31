@@ -53,8 +53,7 @@ struct ShelfScreen: View {
             }
         } preview: {
             VStack(alignment: .leading, spacing: 8) {
-                CoverImage(url: book.coverUrl, source: book.src)
-                    .aspectRatio(1, contentMode: .fit)
+                SquareCover(url: book.coverUrl, source: book.src)
                 Text(book.title).font(.headline).lineLimit(2)
                 if let history {
                     Text(history.chapterTitle).font(.subheadline)
@@ -79,7 +78,7 @@ struct ShelfScreen: View {
             }
             .disabled(saving)
             .navigationTitle("书架")
-            .navigationBarTitleDisplayMode(.large)
+            .tabTitleDisplayMode()
             .navigationDestination(item: $openedBook) { AlbumScreen(album: $0) }
             .alert("移出书架？", isPresented: Binding(
                 get: { bookToRemove != nil },
@@ -241,8 +240,7 @@ private struct FavoriteItem: View {
     var body: some View {
         if grid {
             VStack(alignment: .leading, spacing: 4) {
-                CoverImage(url: favorite.coverUrl, source: favorite.src)
-                    .aspectRatio(1, contentMode: .fit)
+                SquareCover(url: favorite.coverUrl, source: favorite.src)
                     .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
                 .overlay(alignment: .topTrailing) {
                     if newCount > 0 {

@@ -113,46 +113,27 @@ final class ProfileAvatarStore {
 struct ProfileAvatarView: View {
     let image: UIImage?
     var size: CGFloat = 84
-    var showsCameraBadge = false
 
     var body: some View {
-        ZStack(alignment: .bottomTrailing) {
-            Group {
-                if let image {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    ZStack {
-                        Color.orange.opacity(0.12)
-                        Image(systemName: "headphones")
-                            .font(.system(size: size * 0.52, weight: .medium))
-                            .foregroundStyle(Color.orange)
-                    }
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                ZStack {
+                    Color.orange.opacity(0.12)
+                    Image(systemName: "headphones")
+                        .font(.system(size: size * 0.52, weight: .medium))
+                        .foregroundStyle(Color.orange)
                 }
-            }
-            .frame(width: size, height: size)
-            .clipShape(Circle())
-            .overlay {
-                Circle()
-                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
-            }
-
-            if showsCameraBadge {
-                Image(systemName: "camera.fill")
-                    .font(.system(size: max(10, size * 0.16), weight: .semibold))
-                    .foregroundStyle(Color.primary)
-                    .frame(width: size * 0.32, height: size * 0.32)
-                    .background(Color(uiColor: .systemBackground), in: Circle())
-                    .overlay {
-                        Circle()
-                            .stroke(Color.primary.opacity(0.10), lineWidth: 0.5)
-                    }
-                    .shadow(color: .black.opacity(0.12), radius: 3, y: 1)
-                    .offset(x: 2, y: 2)
-                    .accessibilityHidden(true)
             }
         }
         .frame(width: size, height: size)
+        .clipShape(Circle())
+        .overlay {
+            Circle()
+                .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
+        }
     }
 }

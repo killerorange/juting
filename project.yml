@@ -11,8 +11,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.killerorange.juting
-        MARKETING_VERSION: 1.0.3
-        CURRENT_PROJECT_VERSION: 4
+        MARKETING_VERSION: 1.0.4
+        CURRENT_PROJECT_VERSION: 5
         INFOPLIST_FILE: tingshu/Info.plist
         SWIFT_VERSION: "5.0"
         SWIFT_STRICT_CONCURRENCY: minimal
@@ -31,6 +31,9 @@ targets:
         # 文件 App 文件夹名与显示名一致（原 CFBundleName=tingshu）
         CFBundleName: 橘听
         # 与橘读/Zest 一致声明文档类型，文件 App 才稳定注册「我的 iPhone」文件夹
+        # 文档类型只覆盖下载实际可能落盘的扩展名（mp3/m4a/aac/mp4/wav/flac/ogg，
+        # 见 ChapterDownloadManager.audioExtension），不堆无关类型；
+        # Alternate 不抢系统默认打开方式。
         CFBundleDocumentTypes:
           - CFBundleTypeName: 音频
             CFBundleTypeRole: Viewer
@@ -39,8 +42,28 @@ targets:
               - public.audio
               - public.mp3
               - public.mpeg-4-audio
-        CFBundleShortVersionString: "1.0.3"
-        CFBundleVersion: "4"
+              - public.aac-audio
+              - public.mpeg-4
+              - com.microsoft.waveform-audio
+              - org.xiph.flac
+              - org.xiph.ogg-audio
+          # 自有 UTI（对齐橘读/Zest 的文档类型写法）：橘读导入 org.idpf.epub-container、
+          # Zest 导出自有备份类型；橘听的音频类型归自己所有故用 Exported。
+          # 不声明通用扩展名标签，避免与系统 mp3/m4a 等类型抢占解析；
+          # 仅作 LaunchServices 文档能力注册的低风险尝试，Alternate 不抢默认打开。
+          - CFBundleTypeName: 橘听音频
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - com.killerorange.juting.audio
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: com.killerorange.juting.audio
+            UTTypeDescription: 橘听音频
+            UTTypeConformsTo:
+              - public.audio
+              - public.data
+        CFBundleShortVersionString: "1.0.4"
+        CFBundleVersion: "5"
         CFBundleIconName: AppIcon
         CFBundleIcons:
           CFBundlePrimaryIcon:

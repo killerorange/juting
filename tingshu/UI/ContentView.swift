@@ -11,6 +11,9 @@ import UIKit
 struct ContentView: View {
     @State private var selectedTab = 0
     @State private var showPlayer = false
+    /// 选择模式（章节多选 / 我的下载多选）期间隐藏迷你播放条，
+    /// 避免与底部操作条叠层挡行；退出选择模式由子页面恢复。
+    @State private var miniPlayerHiddenForSelection = false
     @Environment(\.appContainer) private var container
     @State private var didRestoreOnLaunch = false
 
@@ -41,9 +44,10 @@ struct ContentView: View {
 
             VStack {
                 Spacer()
-                // 搜索 Tab 隐藏迷你播放条：此前抬高到搜索框上方会挡结果列表；
-                // 隐藏只是不显示，播放不中断，离开搜索 Tab 恢复。
-                if selectedTab != 3 {
+                // 搜索 Tab / 选择模式隐藏迷你播放条：此前抬高到搜索框上方
+                // 会挡结果列表，选择模式会与底部操作条叠层挡行；
+                // 隐藏只是不显示，播放不中断，离开后恢复。
+                if selectedTab != 3 && !miniPlayerHiddenForSelection {
                     MiniPlayerBar(onTap: { showPlayer = true })
                         // iOS 26 浮动底栏上方留呼吸间距，避免与底栏重叠。
                         .padding(.bottom, 72)
@@ -51,12 +55,14 @@ struct ContentView: View {
                 }
             }
             .animation(.easeInOut(duration: 0.25), value: selectedTab)
+            .animation(.easeInOut(duration: 0.25), value: miniPlayerHiddenForSelection)
             .ignoresSafeArea(.keyboard)
         }
         .sheet(isPresented: $showPlayer) {
             PlayerScreen()
         }
         .environment(\.openPlayer, { showPlayer = true })
+        .environment(\.setMiniPlayerHidden, { miniPlayerHiddenForSelection = $0 })
         .onOpenURL { url in
             guard let action = HomeShortcuts.action(for: url) else { return }
             NotificationCenter.default.post(

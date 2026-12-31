@@ -20,8 +20,7 @@ struct BookTile: View, Equatable {
     var rank: Int? = nil
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            CoverImage(url: book.coverUrl, source: book.source)
-                .aspectRatio(1, contentMode: .fit)
+            SquareCover(url: book.coverUrl, source: book.source)
             .overlay(alignment: .topLeading) {
                 if let rank {
                     Text("\(rank)").font(.caption.bold()).foregroundStyle(.white)

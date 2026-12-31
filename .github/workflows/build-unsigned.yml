@@ -117,19 +117,49 @@ jobs:
           ls -la
           du -h "$IPA_NAME"
 
-      - name: Verify Info.plist keys in archive
+      - name: Verify IPA Info.plist identity (unpacked artifact)
         if: success()
         run: |
           set -euo pipefail
-          APP="$DERIVED_DATA/archive/tingshu.xcarchive/Products/Applications/tingshu.app"
-          PLIST="$APP/Info.plist"
-          test -f "$PLIST"
-          plutil -p "$PLIST" | grep -iE "CFBundleDisplayName|CFBundleShortVersionString|CFBundleVersion|UIBackgroundModes|CFBundleIconName" || true
-          BG=$(plutil -extract UIBackgroundModes json -o - "$PLIST")
-          if [[ "$BG" != *'"audio"'* ]]; then
-            echo "::error::UIBackgroundModes is missing 'audio'"
-            exit 1
-          fi
+          # 解包最终 IPA 校验身份键，防止 project.yml / 源 Info.plist 配置源冲突
+          # 把旧身份（朝夕听书/com.tingyou/scheme tingshu）带进产物而无人察觉。
+          rm -rf verify-ipa && mkdir verify-ipa
+          unzip -q "artifact/$IPA_NAME" -d verify-ipa
+          PLIST=$(find verify-ipa/Payload -maxdepth 2 -name Info.plist | head -1)
+          test -n "$PLIST" && test -f "$PLIST"
+          python3 - "$PLIST" <<'PYEOF'
+          import plistlib, re, sys
+          d = plistlib.load(open(sys.argv[1], 'rb'))
+          yml = open('project.yml').read()
+          def yml_val(key):
+              m = re.search(rf'^\s*{key}:\s*"?([^"\n]+)"?\s*$', yml, re.M)
+              assert m, f'{key} not found in project.yml'
+              return m.group(1).strip()
+          def check(name, actual, expected):
+              assert actual == expected, f'{name}: IPA={actual!r} expected={expected!r}'
+              print(f'OK {name} = {actual!r}')
+          check('CFBundleDisplayName', d.get('CFBundleDisplayName'), '橘听')
+          check('CFBundleName', d.get('CFBundleName'), '橘听')
+          check('CFBundleIdentifier', d.get('CFBundleIdentifier'),
+                yml_val('PRODUCT_BUNDLE_IDENTIFIER'))
+          check('CFBundleShortVersionString', d.get('CFBundleShortVersionString'),
+                yml_val('MARKETING_VERSION'))
+          check('CFBundleVersion', str(d.get('CFBundleVersion')),
+                yml_val('CURRENT_PROJECT_VERSION'))
+          schemes = [s for t in d.get('CFBundleURLTypes', [])
+                     for s in t.get('CFBundleURLSchemes', [])]
+          check('CFBundleURLSchemes (only juting)', schemes, ['juting'])
+          check('UIFileSharingEnabled', d.get('UIFileSharingEnabled'), True)
+          check('LSSupportsOpeningDocumentsInPlace',
+                d.get('LSSupportsOpeningDocumentsInPlace'), True)
+          assert 'audio' in d.get('UIBackgroundModes', []), 'UIBackgroundModes missing audio'
+          print('OK UIBackgroundModes contains audio')
+          doc_types = [c for t in d.get('CFBundleDocumentTypes', [])
+                       for c in t.get('LSItemContentTypes', [])]
+          assert 'com.killerorange.juting.audio' in doc_types, 'own UTI missing in document types'
+          print('OK CFBundleDocumentTypes contains com.killerorange.juting.audio')
+          PYEOF
+          APP=$(dirname "$PLIST")
           test -f "$APP/Assets.car"
 
       - name: Upload artifact
@@ -170,19 +200,16 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: 橘听 ${{ github.ref_name }}
           body: |
-            橘听 v1.0.3（未签名 IPA，自签安装，最低 iOS 18）。
+            橘听 v1.0.4（未签名 IPA，自签安装，最低 iOS 18）。
 
             本版改动：
-            1. 整体改为白蓝基调：设置图标统一蓝色，选中态、播放钮、进度条走蓝色；「外观模式」改名「外观」，切换不再卡顿。
-            2. 删除启动页，冷启动直接进书架，安装包更小。
-            3. 流畅度优化：播放进度、下载进度不再牵连整页重绘，液态玻璃减负，书架/发现加大标题。
-            4. 搜索时隐藏迷你播放条，不再挡搜索结果。
-            5. 详情页目录头改为定位、下载、排序三个圆形图标钮，图标居中。
-            6. 下载可多选章节：选择模式勾选后只下选中的；「我的下载」可批量删除。
-            7. 下载文件修复「文件」App 里找不到的问题：我的 iPhone 里会出现「橘听」文件夹。
-            8. 个人资料卡头像可从相册更换，签名可编辑，分享图同步。
-            9. 收听统计照橘读版式重排：数据卡、蓝色柱状图、单书排行；分享先看预览图，可保存到相册。
-            10. 书架管理（排列/排序）移到设置；长按书籍弹出菜单：继续收听、查看详情、移出书架。
+            1. 书架、发现、设置三页统一左上角大标题，紧贴顶部不再留大片空白。
+            2. 发现与书架网格封面统一方形尺寸，标题同行对齐，不再高矮不齐。
+            3. 下载入口简化：章节行图标下单章，目录头「选择」勾选批量下载；选择时页面布局整理，操作条固定底部、不再挡章节。
+            4. 「文件」App 文件夹再修复：补全音频文档类型声明，下载一章后到「我的 iPhone」查看「橘听」文件夹。
+            5. 个人资料卡去掉相机与铅笔小图标，点头像、名字、签名仍可编辑。
+            6. 设置页「外观」右侧值改为浅灰色。
+            7. 稳定性修复：统一应用配置并在构建时自动校验安装包，修复快捷入口，下载完成与文件路径校验更可靠，失败原因可见。
 
             基于开源项目 tangxl00/tingshu（MIT 协议）改造，署名见仓库 LICENSE 与应用内「设置」页。
           files: ./artifact/*.ipa

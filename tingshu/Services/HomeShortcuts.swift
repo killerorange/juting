@@ -29,15 +29,17 @@ enum HomeShortcuts {
     }
 
     /// 判断 URL 是否为本 App 快捷入口动作。
+    /// scheme 与 Info.plist 注册一致只认 juting；返回完整动作串
+    /// （juting://resume / juting://search）与 ContentView 的 switch 对齐。
     static func action(for url: URL) -> String? {
-        guard url.scheme == "tingshu" else { return nil }
-        return url.host
+        guard url.scheme == "juting", let host = url.host else { return nil }
+        return scheme + host
     }
 
-    /// v2.2.6：从 `tingshu://settoken?jwt=<JWT>` 深链提取网关 token。
-    /// 只接受 scheme=tingshu 且 host=settoken，jwt 非空。
+    /// 从 `juting://settoken?jwt=<JWT>` 深链提取网关 token。
+    /// 只接受 scheme=juting（Info.plist 唯一注册 scheme）且 host=settoken，jwt 非空。
     static func gatewayToken(from url: URL) -> String? {
-        guard url.scheme == "tingshu", url.host == "settoken" else { return nil }
+        guard url.scheme == "juting", url.host == "settoken" else { return nil }
         guard let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
               let jwt = items.first(where: { $0.name == "jwt" })?.value,
               !jwt.isEmpty else { return nil }

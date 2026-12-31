@@ -59,12 +59,11 @@ struct MineScreen: View {
                         } label: {
                             ProfileAvatarView(
                                 image: avatarStore.image,
-                                size: 84,
-                                showsCameraBadge: true
+                                size: 84
                             )
                         }
                         .buttonStyle(.plain)
-                        .padding(.top, 12)
+                        .padding(.top, 2)
                         .accessibilityLabel("更换头像")
                         .accessibilityHint("打开相册选择头像，长按可恢复默认头像")
                         .accessibilityIdentifier("profile_avatar")
@@ -82,35 +81,29 @@ struct MineScreen: View {
                                 }
                             }
                         }
-                        HStack(spacing: 6) {
+                        Button {
+                            editingName = profileName
+                            showEditName = true
+                        } label: {
                             Text(profileName)
                                 .font(.system(size: 28, weight: .bold))
-                            Button {
-                                editingName = profileName
-                                showEditName = true
-                            } label: {
-                                Image(systemName: "pencil")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("编辑名字")
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.center)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("编辑名字")
+                        .accessibilityValue(profileName)
                         Button {
                             editingSignature = profileSignature
                             showEditSignature = true
                         } label: {
-                            HStack(spacing: 5) {
-                                Text(profileSignature)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
-                                    .lineLimit(2)
-                                Image(systemName: "pencil")
-                                    .font(.caption)
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .contentShape(Rectangle())
+                            Text(profileSignature)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(2)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("编辑签名")
@@ -122,7 +115,7 @@ struct MineScreen: View {
                                 editingSignature = profileSignature
                                 showEditSignature = true
                             } label: {
-                                Label("编辑签名", systemImage: "pencil")
+                                Text("编辑签名")
                             }
                             if profileSignature != ProfileSignature.defaultText {
                                 Button {
@@ -147,7 +140,7 @@ struct MineScreen: View {
                     }
                     .frame(maxWidth: .infinity)
                     .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 8, trailing: 4))
+                    .listRowInsets(EdgeInsets(top: 0, leading: 4, bottom: 8, trailing: 4))
                 }
 
                 Section("常用") {
@@ -187,6 +180,9 @@ struct MineScreen: View {
                         }
                         .contentShape(Rectangle())
                     }
+                    // 根视图蓝色 tint 会把 Menu 标签染蓝，右侧值+箭头要浅灰：
+                    // Menu 单独压回 secondary tint（行图标显式 accent 蓝、标题主色不受影响）。
+                    .tint(.secondary)
                     .accessibilityIdentifier("mine_theme")
                     Button {
                         showClearCacheConfirm = true
@@ -208,6 +204,7 @@ struct MineScreen: View {
                         // v2.6.2：整行热区，Spacer 空白处也可点
                         .contentShape(Rectangle())
                     }
+                    .tint(.secondary) // 同外观行：右侧值保持浅灰，不被根视图蓝 tint 染蓝
                     .buttonStyle(.pressable)
                 }
 
@@ -229,8 +226,10 @@ struct MineScreen: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .contentMargins(.top, 0, for: .scrollContent) // 大标题下资料卡紧贴，不留空白（照橘读设置页）
             .contentMargins(.bottom, 96, for: .scrollContent) // 迷你播放条上移后底部留白，末行不被挡
-            .toolbar(.hidden, for: .navigationBar)
+            .navigationTitle("设置")
+            .tabTitleDisplayMode()
             .onAppear {
                 cacheBytes = CacheCleaner.cacheSizeBytes()
             }

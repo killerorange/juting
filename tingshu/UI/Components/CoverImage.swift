@@ -3,6 +3,20 @@ import UIKit
 
 /// 封面图（增强 5.2）：改为经 CoverImageCache（内存 + 100MB 磁盘 URLCache）加载，
 /// 替代 AsyncImage 默认无磁盘缓存的行为。
+/// 网格封面：透明方框先定 1:1 尺寸，封面填充裁切，
+/// 源图方竖不一也不会把格子撑高（aspectRatio 直接加封面压不住源图比例）。
+struct SquareCover: View {
+    let url: String?
+    var source: String? = nil
+    var body: some View {
+        Color.clear
+            .aspectRatio(1, contentMode: .fit)
+            .overlay { CoverImage(url: url, source: source) }
+            .background(Color(.systemGray5))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+}
+
 struct CoverImage: View {
     let url: String?
     /// nil = 填满容器（网格格子用 aspectRatio 定形，避免每格 GeometryReader）。

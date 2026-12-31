@@ -33,6 +33,7 @@ struct AlbumScreen: View {
     @Environment(\.appContainer) private var container
     @Environment(\.modelContext) private var modelContext
     @Environment(\.openPlayer) private var openPlayer
+    @Environment(\.setMiniPlayerHidden) private var setMiniPlayerHidden
     // v2.0.10：详情页相关推荐（本地收藏/历史，纯函数打分）
     @Query private var allFavorites: [FavoriteModel]
     @Query private var allHistory: [HistoryModel]
@@ -168,6 +169,7 @@ struct AlbumScreen: View {
                             }
                         }
                         .font(.subheadline)
+                        .frame(height: 40)
                         .accessibilityIdentifier("album_download_select_toggle")
                         if !isSelectingForDownload {
                         if let index = chapters.firstIndex(where: isCurrentChapter) {
@@ -186,21 +188,6 @@ struct AlbumScreen: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel("定位当前章")
                         }
-                        Button {
-                            ChapterDownloadManager.shared.enqueueBatch(
-                                album: album,
-                                chapters: displayedChapters.map { ($0.chapter, $0.position) })
-                        } label: {
-                            Image(systemName: "tray.and.arrow.down")
-                                .font(.system(size: 16, weight: .medium))
-                                .foregroundStyle(Color.accentColor)
-                                .frame(width: 40, height: 40)
-                                .glassSurface(in: Circle(), interactive: true)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("下载本组")
-                        .accessibilityIdentifier("album_download_group")
                         Button {
                             chaptersReversed.toggle()
                             selectedGroup = chaptersReversed
@@ -283,26 +270,13 @@ struct AlbumScreen: View {
                         }
                         }
                         .contextMenu {
-                            if !isSelectingForDownload {
-                                Button("选择章节下载") {
-                                    withAnimation(.easeInOut(duration: 0.25)) {
-                                        isSelectingForDownload = true
-                                    }
-                                    if isDownloadSelectable(ch) {
-                                        selectedPositions.insert(row.position)
-                                    }
-                                }
-                            }
+                            // 下载入口只留两个：行尾图标下单章、目录头「选择」多选。
+                            // 长按菜单不再重复下载项，仅已下载时保留删除。
                             if let rec = ChapterDownloadManager.shared.record(
                                 src: album.source, albumId: album.albumId, chapterIdx: ch.index),
                                rec.state == .done {
                                 Button("删除下载", role: .destructive) {
                                     ChapterDownloadManager.shared.delete(id: rec.id)
-                                }
-                            } else {
-                                Button("下载本章") {
-                                    ChapterDownloadManager.shared.enqueue(
-                                        album: album, chapter: ch, position: row.position)
                                 }
                             }
                             Button(isChapterListened(ch) ? "标为未听" : "标为已听") {
@@ -356,15 +330,28 @@ struct AlbumScreen: View {
             }
         }
         .listStyle(.insetGrouped)
-        // 迷你播放条上移后底部留白，末章不被挡；选择模式再让出操作条高度
-        .contentMargins(.bottom, isSelectingForDownload ? 190 : 96, for: .scrollContent)
-        .overlay(alignment: .bottom) {
+        // 非选择模式留白避开迷你播放条；选择模式迷你条隐藏，操作条走
+        // safeAreaInset 固定贴底栏上方并自动给列表让出高度，末行完整露出，
+        // 只再补一点呼吸间距，不再浮在列表中间挡行。
+        .contentMargins(.bottom, isSelectingForDownload ? 12 : 96, for: .scrollContent)
+        .safeAreaInset(edge: .bottom) {
             if isSelectingForDownload {
                 downloadSelectionBar
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .animation(.easeInOut(duration: 0.25), value: isSelectingForDownload)
+        // 选择模式隐藏迷你播放条（播放不断），退出恢复；页面被推走/返回
+        // 时按当前模式同步，避免迷你条该隐不隐、该回不回。
+        .onChange(of: isSelectingForDownload) { _, selecting in
+            setMiniPlayerHidden(selecting)
+        }
+        .onAppear {
+            if isSelectingForDownload { setMiniPlayerHidden(true) }
+        }
+        .onDisappear {
+            if isSelectingForDownload { setMiniPlayerHidden(false) }
+        }
         .navigationTitle(album.title)
         .navigationBarTitleDisplayMode(.large)
         // v2.2.5：章节加载改非结构化 Task——`.task` 会随视图重渲染/滚动取消，
@@ -634,12 +621,9 @@ struct AlbumScreen: View {
         exitDownloadSelection()
     }
 
-    /// 迷你播放条是否在显示（决定操作条浮多高才不与它重叠）。
-    private var hasMiniPlayer: Bool {
-        !(container?.playbackManager.currentAlbumTitle.isEmpty ?? true)
-    }
-
-    /// 选择模式底部玻璃操作条：全选本组 / 已选计数 / 下载。
+    /// 选择模式底部操作条：全选本组 / 已选计数 / 下载。
+    /// safeAreaInset 固定贴底栏上方；实底厚材质不透行文字，
+    /// 下载按钮胶囊化，已选 0 章时灰底禁用态一眼可辨。
     private var downloadSelectionBar: some View {
         HStack(spacing: 16) {
             Button(allDisplayedSelected ? "取消全选" : "全选本组") {
@@ -649,25 +633,40 @@ struct AlbumScreen: View {
                     selectedPositions.formUnion(selectableDisplayedPositions)
                 }
             }
+            .foregroundStyle(Color.accentColor)
             .accessibilityIdentifier("album_download_select_all")
             Spacer()
             Text("已选 \(selectedPositions.count) 章")
                 .foregroundStyle(.secondary)
+                .monospacedDigit()
             Button {
                 downloadSelectedChapters()
             } label: {
-                Text("下载").fontWeight(.semibold)
+                Text("下载")
+                    .fontWeight(.semibold)
+                    .foregroundStyle(selectedPositions.isEmpty
+                                     ? Color.secondary : Color.white)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 8)
+                    .background(selectedPositions.isEmpty
+                                ? Color.secondary.opacity(0.18)
+                                : Color.accentColor,
+                                in: Capsule())
             }
+            .buttonStyle(.plain)
             .disabled(selectedPositions.isEmpty)
             .accessibilityIdentifier("album_download_selected")
         }
         .font(.subheadline)
         .padding(.horizontal, 18)
-        .padding(.vertical, 14)
-        .glassCapsule()
+        .padding(.vertical, 10)
+        .background(.thickMaterial, in: Capsule())
+        .overlay {
+            Capsule().stroke(Color.primary.opacity(0.12), lineWidth: 0.75)
+        }
+        .shadow(color: Color.black.opacity(0.12), radius: 10, y: 3)
         .padding(.horizontal, 16)
-        // 浮在迷你播放条上方；无播放条时浮在底栏上方
-        .padding(.bottom, hasMiniPlayer ? 146 : 92)
+        .padding(.bottom, 8)
     }
 
     /// 章节行下载状态按钮：拆独立子视图隔离 records 读取，

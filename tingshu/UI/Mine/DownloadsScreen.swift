@@ -5,6 +5,7 @@ import SwiftUI
 struct DownloadsScreen: View {
     @Environment(\.appContainer) private var container
     @Environment(\.openPlayer) private var openPlayer
+    @Environment(\.setMiniPlayerHidden) private var setMiniPlayerHidden
     @State private var isSelecting = false
     @State private var selectedIds: Set<String> = []
     @State private var showDeleteConfirm = false
@@ -27,6 +28,13 @@ struct DownloadsScreen: View {
 
     var body: some View {
         List {
+            if let operationError = manager.operationError {
+                Section {
+                    Label(operationError, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
             if manager.records.isEmpty {
                 ContentUnavailableView(
                     "暂无下载",
@@ -56,6 +64,9 @@ struct DownloadsScreen: View {
             }
         }
         .listStyle(.insetGrouped)
+        // 非选择模式留白避开迷你播放条；选择模式迷你条隐藏，
+        // safeAreaInset 操作条自动让高，只补呼吸间距。
+        .contentMargins(.bottom, isSelecting ? 12 : 96, for: .scrollContent)
         .navigationTitle("我的下载")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -70,8 +81,19 @@ struct DownloadsScreen: View {
                 }
             }
         }
+        // 操作条 safeAreaInset 固定贴底栏上方并自动给列表让高，末行不被挡；
+        // 选择模式同时隐藏迷你播放条（播放不断），避免叠层。
         .safeAreaInset(edge: .bottom) {
             if isSelecting { selectionBar }
+        }
+        .onChange(of: isSelecting) { _, selecting in
+            setMiniPlayerHidden(selecting)
+        }
+        .onAppear {
+            if isSelecting { setMiniPlayerHidden(true) }
+        }
+        .onDisappear {
+            if isSelecting { setMiniPlayerHidden(false) }
         }
         .confirmationDialog(
             "删除已选的 \(selectedIds.count) 章？",
@@ -89,7 +111,7 @@ struct DownloadsScreen: View {
     }
 
     private var selectionBar: some View {
-        HStack {
+        HStack(spacing: 16) {
             Button(selectedIds.count == manager.records.count ? "取消全选" : "全选") {
                 if selectedIds.count == manager.records.count {
                     selectedIds.removeAll()
@@ -97,17 +119,39 @@ struct DownloadsScreen: View {
                     selectedIds = Set(manager.records.map(\.id))
                 }
             }
+            .foregroundStyle(Color.accentColor)
             Spacer()
             Text("已选 \(selectedIds.count) 章")
-                .font(.subheadline).foregroundStyle(.secondary)
-            Spacer()
-            Button("删除", role: .destructive) { showDeleteConfirm = true }
-                .disabled(selectedIds.isEmpty)
-                .fontWeight(.semibold)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            Button {
+                showDeleteConfirm = true
+            } label: {
+                Text("删除")
+                    .fontWeight(.semibold)
+                    .foregroundStyle(selectedIds.isEmpty
+                                     ? Color.secondary : Color.white)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 8)
+                    .background(selectedIds.isEmpty
+                                ? Color.secondary.opacity(0.18)
+                                : Color.red,
+                                in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(selectedIds.isEmpty)
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 12)
-        .background(.bar)
+        .font(.subheadline)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        // 与章节多选操作条同款：实底厚材质胶囊，不透行文字。
+        .background(.thickMaterial, in: Capsule())
+        .overlay {
+            Capsule().stroke(Color.primary.opacity(0.12), lineWidth: 0.75)
+        }
+        .shadow(color: Color.black.opacity(0.12), radius: 10, y: 3)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 8)
     }
 
     @ViewBuilder

@@ -41,4 +41,18 @@ extension View {
         glassSurface(in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous),
                      interactive: interactive)
     }
+
+    /// Tab 页左上角大标题（照橘读）：iOS 26 用 inlineLarge，大标题紧贴
+    /// 状态栏下方、不预留一整行空白；旧系统回退 .large。
+    /// large=false 时为居中小标题（搜索页）。
+    @ViewBuilder
+    func tabTitleDisplayMode(large: Bool = true) -> some View {
+        if !large {
+            self.navigationBarTitleDisplayMode(.inline)
+        } else if #available(iOS 26.0, *) {
+            self.toolbarTitleDisplayMode(.inlineLarge)
+        } else {
+            self.navigationBarTitleDisplayMode(.large)
+        }
+    }
 }
