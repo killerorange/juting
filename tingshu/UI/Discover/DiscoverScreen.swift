@@ -16,6 +16,8 @@ struct DiscoverScreen: View {
     /// 右侧搜索圆圈进独立搜索页（历史/大家都在听/结果），两态彻底分开。
     enum Mode { case discover, search }
     var mode: Mode = .discover
+    /// v1.3.0 听书页分段内嵌（仅发现模式）：标题/导航由听书页统一提供。
+    var embedded = false
     @Environment(\.appContainer) private var appContainer
     @State private var viewModel = DiscoverViewModel()
     /// v2.5.6：默认音源改 B站，分类落其「热门推荐」（hot）。
@@ -135,7 +137,14 @@ struct DiscoverScreen: View {
     }
 
     var body: some View {
-        NavigationStack {
+        if embedded {
+            content
+        } else {
+            NavigationStack { content }
+        }
+    }
+
+    private var content: some View {
             VStack(spacing: 0) {
                 if mode == .search {
                     searchContent
@@ -177,8 +186,10 @@ struct DiscoverScreen: View {
             }
             // 搜索页保留原生顶栏小标题（照橘读），.searchable 才有完整挂载环境；
             // 发现页左上角大标题（照橘读书架），下方接 segmented/分类胶囊。
-            .navigationTitle(mode == .search ? "搜索" : "发现")
-            .tabTitleDisplayMode(large: mode != .search)
+            .modifier(EmbeddedTitleModifier(
+                embedded: embedded,
+                title: mode == .search ? "搜索" : "发现",
+                large: mode != .search))
             .onAppear {
                 history = historyStore.all
                 if mode == .search {
@@ -190,7 +201,6 @@ struct DiscoverScreen: View {
                     syncSources()
                 }
             }
-        }
         // v1.4.2 · 悦听安全验证迁移 → build 45 · 反馈 3：悦听（ytysxs）全链摘除——
         // verifyHint / verify sheet / AntibotException 闭环整体删除
         //（不再有反爬验证源，存量悦听书播放走 describePlaybackError 提示）。
