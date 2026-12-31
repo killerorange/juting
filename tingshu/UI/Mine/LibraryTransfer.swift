@@ -46,6 +46,7 @@ struct LibraryArchive: Codable {
         var hourlyMs: [String: Int64]
         var bookMs: [String: Int64]
         var bookDailyMs: [String: Int64]
+        var bookHourlyMs: [String: Int64]? // v1.0.9 新增，旧备份缺失为 nil
         var bookTitles: [String: String]
         var streakDays: Int
         var lastListenDay: String?
@@ -99,6 +100,7 @@ struct LibraryArchive: Codable {
             hourlyMs: intDict("listening_hourly_ms"),
             bookMs: intDict("listening_book_ms"),
             bookDailyMs: intDict("listening_book_daily_ms"),
+            bookHourlyMs: intDict("listening_book_hourly_ms"),
             bookTitles: defaults.dictionary(forKey: "listening_book_title") as? [String: String] ?? [:],
             streakDays: defaults.integer(forKey: "listening_streak_days"),
             lastListenDay: defaults.string(forKey: "listening_last_day"))
@@ -209,6 +211,7 @@ struct LibraryArchive: Codable {
             mergeDict("listening_hourly_ms", stats.hourlyMs)
             mergeDict("listening_book_ms", stats.bookMs)
             mergeDict("listening_book_daily_ms", stats.bookDailyMs)
+            mergeDict("listening_book_hourly_ms", stats.bookHourlyMs ?? [:])
             var titles = defaults.dictionary(forKey: "listening_book_title") as? [String: String] ?? [:]
             for (k, v) in stats.bookTitles where titles[k] == nil { titles[k] = v }
             defaults.set(titles, forKey: "listening_book_title")
