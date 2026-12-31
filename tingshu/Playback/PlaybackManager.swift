@@ -1525,12 +1525,10 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         // 静默装载/镜像重建不触发；已下载/排队中由下载队列自身去重跳过。
         if autoPlay, !silentWrite, !keepMirrorChain,
            AutoDownloadSettings.isEnabled, let album = currentAlbum {
-            let start = currentChapterIdx + 1
-            let end = min(start + AutoDownloadSettings.count, currentChapters.count)
-            if start < end {
-                let items = (start..<end)
-                    .filter { !currentChapters[$0].isPaid }
-                    .map { (chapter: currentChapters[$0], position: $0) }
+            let items = AutoDownloadSettings.queueItems(
+                chapters: currentChapters, currentIndex: currentChapterIdx,
+                count: AutoDownloadSettings.count)
+            if !items.isEmpty {
                 // 只入队不立即下载：在线章期间下载闸门关闭，队列暂停；
                 // 本地章/暂停/播完开闸后才真正下载，不与在线流并发。
                 Task { @MainActor in
@@ -1621,6 +1619,9 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
                    self.pendingSeekGeneration == loadGeneration {
                     self.pendingSeekMs = nil
                     self.player.rate = 0
+                    // 字幕：就绪后恢复进度 seek 同样是音频不连续点，
+                    // flush 环缓冲并重启识别，避免章首音频串入字幕。
+                    self.subtitles.discontinuity()
                     self.player.seek(
                         to: CMTime(seconds: Double(seekMs) / 1000.0,
                                    preferredTimescale: 1000),
