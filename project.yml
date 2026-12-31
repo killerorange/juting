@@ -11,8 +11,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.killerorange.juting
-        MARKETING_VERSION: 1.0.11
-        CURRENT_PROJECT_VERSION: 11
+        MARKETING_VERSION: 1.1.0
+        CURRENT_PROJECT_VERSION: 12
         INFOPLIST_FILE: tingshu/Info.plist
         SWIFT_VERSION: "5.0"
         SWIFT_STRICT_CONCURRENCY: minimal
@@ -62,8 +62,8 @@ targets:
             UTTypeConformsTo:
               - public.audio
               - public.data
-        CFBundleShortVersionString: "1.0.11"
-        CFBundleVersion: "11"
+        CFBundleShortVersionString: "1.1.0"
+        CFBundleVersion: "12"
         CFBundleIconName: AppIcon
         CFBundleIcons:
           CFBundlePrimaryIcon:
@@ -73,6 +73,7 @@ targets:
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         NSPhotoLibraryAddUsageDescription: 用于把收听统计分享图保存到你的相册
+        NSSpeechRecognitionUsageDescription: 用于边听边看字幕，把正在播放的声音实时转成文字
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UIBackgroundModes:
