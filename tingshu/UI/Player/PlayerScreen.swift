@@ -334,6 +334,10 @@ struct PlayerScreen: View {
             // Bug 2：收藏态从数据库初始化（原为固定 false）
             await refreshFavorite()
         }
+        .onAppear {
+            // 详情页可能刚切换收藏；每次打开播放页都回读仓库同步爱心状态。
+            Task { await refreshFavorite() }
+        }
     }
 
     /// 收藏定位键：当前专辑变化时重新查库

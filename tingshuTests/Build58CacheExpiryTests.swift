@@ -110,21 +110,20 @@ final class Build58CacheExpiryTests: XCTestCase {
                      "过期条目必须被移除（否则时钟回拨仍会命中，等于把过期地址留着踩）")
     }
 
-    /// 行为级：非代理域（tingyou redirect 直链）**不设 TTL**——同样老的条目仍命中。
-    /// 理由见 TTL 注释：redirect 直链无 deadline 语义，且该分支没有取流拒绝的观测点。
+    /// 行为级：非代理域直链使用 2 分钟短 TTL，切回旧章优先现解析。
     @MainActor
-    func testNonBiliCacheIgnoresTtl() throws {
+    func testNonBiliCacheUsesShortTtl() throws {
         let pm = PlaybackManager(playbackRepository: nil, skipStore: isolatedSkipStore())
         let key = tingyouKey()
         let t0 = Self.nowMs()
         pm.seedResolvedCacheForTesting(key: key, url: Self.tingyouUrl, resolvedAtMs: t0)
-        pm.resolveClockMsProvider = { t0 + PlaybackManager.biliSignedUrlCacheTTLMs * 6 }
-        XCTAssertEqual(pm.prepareCachedServe(forKey: key), Self.tingyouUrl,
-                       "非 B站 redirect 直链没有签名过期语义，不得套用 B站 TTL（否则把可用直链判死）")
+        pm.resolveClockMsProvider = { t0 + PlaybackManager.directUrlCacheTTLMs + 1 }
+        XCTAssertNil(pm.prepareCachedServe(forKey: key),
+                     "非代理域直链超过 2 分钟必须过期并现解析")
     }
 
-    /// 纯函数三态（生产与用例共用）：只对代理域直链限时。
-    func testIsCacheEntryExpiredOnlyAppliesToProxiedHosts() {
+    /// 纯函数三态（生产与用例共用）：代理域 10 分钟、非代理域 2 分钟。
+    func testIsCacheEntryExpiredAppliesHostSpecificTtl() {
         let t0: Int64 = 1_700_000_000_000
         let ttl = PlaybackManager.biliSignedUrlCacheTTLMs
         XCTAssertFalse(PlaybackManager.isCacheEntryExpired(
@@ -134,8 +133,13 @@ final class Build58CacheExpiryTests: XCTestCase {
             .init(url: Self.biliUrl, resolvedAtMs: t0), nowMs: t0 + ttl + 1),
             "超过阈值必须判过期")
         XCTAssertFalse(PlaybackManager.isCacheEntryExpired(
-            .init(url: Self.tingyouUrl, resolvedAtMs: t0), nowMs: t0 + ttl * 100),
-            "非代理域直链任何年龄都不得判过期")
+            .init(url: Self.tingyouUrl, resolvedAtMs: t0),
+            nowMs: t0 + PlaybackManager.directUrlCacheTTLMs),
+            "非代理域直链恰好 2 分钟不得判过期")
+        XCTAssertTrue(PlaybackManager.isCacheEntryExpired(
+            .init(url: Self.tingyouUrl, resolvedAtMs: t0),
+            nowMs: t0 + PlaybackManager.directUrlCacheTTLMs + 1),
+            "非代理域直链超过 2 分钟必须判过期")
     }
 
     // MARK: - 修复 2 · 失败即淘汰（手动重试走现解析，不再踩同一过期地址）

@@ -73,6 +73,24 @@ struct AlbumScreen: View {
         return RecommendationService.related(to: selfCandidate, from: candidates)
     }
 
+    /// 详情页收藏态直接读 SwiftData 查询，与书架同源；播放页回读同一仓库。
+    private var isFavorite: Bool {
+        allFavorites.contains { $0.src == album.source && $0.albumId == album.albumId }
+    }
+
+    private func toggleFavorite() {
+        guard let repo = container?.albumRepository else { return }
+        let wasFavorite = isFavorite
+        Task {
+            if wasFavorite {
+                await repo.removeFavorite(src: album.source, albumId: album.albumId,
+                                          detailPath: album.detailPath)
+            } else {
+                await repo.addFavorite(album: album)
+            }
+        }
+    }
+
     private var completed: Set<Int64> {
         let _ = ListeningLibrary.shared.revision // 已听标记变更时刷新目录 ✓ 与计数
         return ListeningLibrary.shared.completed(album.listeningKey)
@@ -317,6 +335,19 @@ struct AlbumScreen: View {
         }
         .navigationTitle(album.title)
         .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { toggleFavorite() } label: {
+                    Image(systemName: isFavorite ? "heart.fill" : "heart")
+                        .foregroundStyle(isFavorite ? Color.accentColor : Color.secondary)
+                        .frame(width: 40, height: 40)
+                        .glassSurface(in: Circle(), interactive: true)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isFavorite ? "移出书架" : "加入书架")
+                .accessibilityIdentifier("album_favorite_toggle")
+            }
+        }
         // v2.2.5：章节加载改非结构化 Task——`.task` 会随视图重渲染/滚动取消，
         // 分页音源多页串行时更容易撞上取消，表现为「章节加载失败：cancelled」。
         // 用独立 Task 承载，不继承视图取消传播；isLoading 由 loadChapters 自身收口。

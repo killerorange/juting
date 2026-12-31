@@ -52,6 +52,9 @@ final class ChapterDownloadManager {
     private var activeTask: URLSessionDownloadTask?
     private var activeId: String?
     private var activeToken: UUID?
+    /// 在线播放闸门：当前章走网络流时暂停整章下载队列，避免与 AVPlayer
+    /// 并发抢连接导致 -999；本地章/暂停/播完后由 PlaybackManager 打开。
+    private var playbackGateClosed = false
     private var delegate: DownloadDelegate?
     @ObservationIgnored private lazy var session: URLSession = {
         let config = URLSessionConfiguration.default
@@ -70,6 +73,35 @@ final class ChapterDownloadManager {
     private init() {
         loadRecords()
         rebuildIndex()
+    }
+
+    func setPlaybackGate(closed: Bool) {
+        guard playbackGateClosed != closed else {
+            if !closed { processNext() }
+            return
+        }
+        playbackGateClosed = closed
+        if closed {
+            if let activeTask {
+                activeTask.suspend()
+            } else if let activeId,
+                      let i = records.firstIndex(where: { $0.id == activeId }),
+                      records[i].state == .downloading {
+                // 尚在解析直链、下载任务未创建：退回排队，旧解析结果回来后
+                // 会因 activeId/token 已清而被丢弃，不会偷偷开下。
+                records[i].state = .pending
+                records[i].progress = 0
+                self.activeId = nil
+                activeToken = nil
+                saveRecords()
+            }
+        } else {
+            if let activeTask {
+                activeTask.resume()
+            } else {
+                processNext()
+            }
+        }
     }
 
     func configure(repository: PlaybackRepository) {
@@ -219,7 +251,7 @@ final class ChapterDownloadManager {
     // MARK: - 队列
 
     private func processNext() {
-        guard activeTask == nil, activeId == nil, repository != nil,
+        guard !playbackGateClosed, activeTask == nil, activeId == nil, repository != nil,
               let i = records.firstIndex(where: { $0.state == .pending }) else { return }
         records[i].state = .downloading
         records[i].progress = 0
@@ -235,7 +267,7 @@ final class ChapterDownloadManager {
                     src: record.album.source, albumId: record.album.albumId,
                     chapterIdx: record.chapterIndex, detailPath: record.album.detailPath)
                 guard let url = URL(string: urlString) else { throw URLError(.badURL) }
-                guard activeId == record.id, activeToken == token else { return } // 已被删除/重下
+                guard !playbackGateClosed, activeId == record.id, activeToken == token else { return } // 已被删除/重下/在线播放闸门关闭
                 let task = session.downloadTask(with: url)
                 activeTask = task
                 // 注册时传记录快照：完成回调在 URLSession 线程同步算目标路径并落盘，

@@ -15,7 +15,7 @@ final class ChapterAudioCache {
 
     private let fileManager = FileManager.default
     private let lock = NSLock()
-    private var inFlight: [String: Task<URL?, Never>] = [:]
+    private var inFlight: [String: (token: UUID, task: Task<URL?, Never>)] = [:]
 
     private var priority = Priority()
 
@@ -58,6 +58,15 @@ final class ChapterAudioCache {
         return url
     }
 
+    /// 切章/在线起播时取消全部整章预取的底层下载，不能只取消外层等待任务。
+    func cancelAllInFlight() {
+        lock.lock()
+        let tasks = inFlight.values.map(\.task)
+        inFlight.removeAll()
+        lock.unlock()
+        tasks.forEach { $0.cancel() }
+    }
+
     /// 后台预取一章。重复 key 复用同一 Task，避免并发重复下载。
     func prefetch(key: String, request: URLRequest, session: URLSession) async -> URL? {
         if let existing = cachedFileURL(forKey: key) { return existing }
@@ -65,8 +74,9 @@ final class ChapterAudioCache {
         lock.lock()
         if let running = inFlight[key] {
             lock.unlock()
-            return await running.value
+            return await running.task.value
         }
+        let token = UUID()
         let task = Task { [weak self] () -> URL? in
             guard let self else { return nil }
             let dest = self.rootDirectory.appendingPathComponent(Self.sanitizedFileName(forKey: key))
@@ -74,6 +84,7 @@ final class ChapterAudioCache {
                 .appendingPathComponent(dest.lastPathComponent + ".part")
             do {
                 let (data, response) = try await session.data(for: request)
+                try Task.checkCancellation()
                 guard let http = response as? HTTPURLResponse,
                       (200..<300).contains(http.statusCode), !data.isEmpty,
                       Int64(data.count) <= Self.maxBytes else {
@@ -87,12 +98,14 @@ final class ChapterAudioCache {
                 return nil
             }
         }
-        inFlight[key] = task
+        inFlight[key] = (token, task)
         lock.unlock()
 
         let result = await task.value
         lock.lock()
-        inFlight.removeValue(forKey: key)
+        if inFlight[key]?.token == token {
+            inFlight.removeValue(forKey: key)
+        }
         lock.unlock()
         return result
     }

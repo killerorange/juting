@@ -671,6 +671,14 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
     /// 下载抢带宽/连接时 AVPlayer 请求被取消。用户手动重试/切章开启
     /// 新一轮装载时重置。
     private var cancelledRetryUsed = false
+    /// 当前章是否命中已下载/预缓存本地文件。在线流播放期间禁止整章预取与
+    /// 下载队列并发；本地章才允许后台预取后续章。
+    @ObservationIgnored private var currentChapterIsLocalFile = false
+    /// 当前条目是否已 readyToPlay；恢复进度 seek 延后到就绪后执行，
+    /// 避免装载瞬间 seek 的 Range 请求与起播请求并发互相取消。
+    @ObservationIgnored private var currentItemReady = false
+    @ObservationIgnored private var pendingSeekMs: Int64?
+    @ObservationIgnored private var pendingSeekGeneration: UInt64 = 0
     private let mirrorLock = NSLock()
     /// build 48 · 需求 4：watchdog 慢速延长观察的采样基线与延长轮次——
     /// 到点采样 totalForwardedBytes，增量 ≥ streamProgressFloorBytes 视为
@@ -842,6 +850,9 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
     /// 直链判过期；它们真失效时的兜底是修复 2（item `.failed` 清掉该章缓存，
     /// 手动重试即现解析）。
     static let biliSignedUrlCacheTTLMs: Int64 = 10 * 60 * 1000
+    /// 非代理域直链同样会随会话/调度失效；真机所有书第 1–2 章系统性
+    /// -999 后收紧到 2 分钟，切回旧章时优先现解析，不踩旧直链。
+    static let directUrlCacheTTLMs: Int64 = 2 * 60 * 1000
 
     /// build 58 · 修复 1：缓存时刻来源（毫秒）。生产读系统时间；用例注入可推进
     /// 的时钟，从而对「过期」这条纯时间判据做行为级取证（不必真等 10 分钟）。
@@ -947,6 +958,48 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
     private func applyRate() {
         guard isPlaying else { return }
         player.rate = speed
+    }
+
+    /// 在线流与整章下载互斥闸门。装载/播放/暂停/失败/播完都汇聚到这里，
+    /// 保证下载队列状态与当前章来源一致；主线程同步生效，非主线程投递主队列。
+    private func updateDownloadPlaybackGate() {
+        let closed = playbackRequested && !currentChapterIsLocalFile
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                ChapterDownloadManager.shared.setPlaybackGate(closed: closed)
+            }
+        } else {
+            DispatchQueue.main.async {
+                ChapterDownloadManager.shared.setPlaybackGate(closed: closed)
+            }
+        }
+    }
+
+    /// 切章/在线起播前停掉所有整章后台下载：外层预取任务、预缓存底层
+    /// URLSession 任务一并取消，下载队列由闸门暂停。
+    private func cancelBackgroundChapterDownloads() {
+        prefetchTask?.cancel()
+        prefetchTask = nil
+        ChapterAudioCache.shared.cancelAllInFlight()
+    }
+
+    /// 失败重试的续播位置：已真实播到断点就从断点续，不退回装载起点；
+    /// 尚未产生实时位置时才用历史恢复位置。静默装载保持目标位置语义。
+    static func retryResumeMs(suppressed: Bool, livePositionMs: Int64,
+                              launchStartPosMs: Int64, durationMs: Int64) -> Int64 {
+        if suppressed { return launchStartPosMs }
+        if livePositionMs > 0,
+           durationMs <= 0 || livePositionMs < durationMs - 1_000 {
+            return livePositionMs
+        }
+        return launchStartPosMs
+    }
+
+    private func retryResumeMs() -> Int64 {
+        Self.retryResumeMs(suppressed: historyWriteSuppressed,
+                           livePositionMs: currentPositionMs,
+                           launchStartPosMs: launchStartPosMs,
+                           durationMs: durationMs)
     }
 
     /// build 27：音频会话中断结束是否应恢复播放并重放速率（纯函数供单测）。
@@ -1373,6 +1426,15 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         guard currentChapterIdx < currentChapters.count else { return }
         playbackRequested = autoPlay
         if !autoPlay { isPlaying = false }
+        currentItemReady = false
+        pendingSeekMs = nil
+        // 新章来源未判定前先按在线流关闸，切章瞬间就停整章下载；
+        // 命中本地文件后在下方重新开闸。
+        if autoPlay {
+            currentChapterIsLocalFile = false
+            updateDownloadPlaybackGate()
+        }
+        cancelBackgroundChapterDownloads()
         loaderLock.lock()
         if keepMirrorChain && chapterStartupTerminated {
             loaderLock.unlock()
@@ -1383,7 +1445,12 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         let loadGeneration = chapterLoadGeneration
         activeResourceLoaderID = nil
         acceptedResolveGeneration = nil
+        // 切章必须取消旧章解析/代理取流任务，不能只靠代次守卫丢弃结果；
+        // 旧任务继续占连接正是切回第一章时与新章起播并发取消的来源。
+        let staleLoaderTasks = Array(loaderTasks.values)
+        loaderTasks.removeAll()
         loaderLock.unlock()
+        staleLoaderTasks.forEach { $0.cancel() }
         // build 59 · P1-1：重载次数计数（测试接缝，见 `chapterLoadCountForTesting`）。
         chapterLoadCountStorage += 1
         // build 57 · 复检 P2-2：记下本次装载的目标起播位置（早退分支同样生效），
@@ -1429,11 +1496,8 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         if !keepMirrorChain || chapterStartupStartedAtMs == nil {
             chapterStartupStartedAtMs = startupClockMsProvider()
         }
-        // 新章起播期先停掉上一轮预取整章下载，避免与当前章在线取流抢
-        // 带宽/连接（第一章未预缓存时最易被取消 -999）；当前章就绪后
-        // 再延迟恢复预取（见 statusObserver readyToPlay）。
-        prefetchTask?.cancel()
-        prefetchTask = nil
+        // 上一轮整章预取已在装载入口连同底层下载一并取消；在线章播放
+        // 全程不再恢复预取，只有本地章就绪后才预取后续章。
         if !keepMirrorChain {
             cancelledRetryUsed = false
             mirrorLock.lock()
@@ -1465,9 +1529,9 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
                 let items = (start..<end)
                     .filter { !currentChapters[$0].isPaid }
                     .map { (chapter: currentChapters[$0], position: $0) }
-                // 延迟入队，避免与当前章起播在线取流抢带宽（第一章 -999 形态）。
+                // 只入队不立即下载：在线章期间下载闸门关闭，队列暂停；
+                // 本地章/暂停/播完开闸后才真正下载，不与在线流并发。
                 Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 8_000_000_000)
                     ChapterDownloadManager.shared.enqueueBatch(album: album, chapters: items)
                 }
             }
@@ -1499,6 +1563,8 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
             // 否则切章后到首个时钟拍之前，`currentPositionMs` 仍是**上一章**的位置，
             // 镜像重建会拿它当续播点（跨章错位 seek）。
             currentPositionMs = startMs
+            currentChapterIsLocalFile = false
+            updateDownloadPlaybackGate()
             if !silentWrite { recordHistory(force: true, positionMs: startMs) }
             scheduleNextChapterPrefetch()
             return
@@ -1519,6 +1585,8 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
             src: currentAlbum?.source ?? "", albumId: currentAlbum?.albumId ?? 0,
             chapterIdx: ch.index)
         let cachedFile = downloadedFile ?? ChapterAudioCache.shared.cachedFileURL(forKey: uri)
+        currentChapterIsLocalFile = cachedFile != nil
+        updateDownloadPlaybackGate()
         let asset = AVURLAsset(url: cachedFile ?? url)
         if cachedFile == nil {
             loaderLock.lock()
@@ -1542,11 +1610,36 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
                 self?.playbackWatchdog = nil
                 self?.chapterStartupStartedAtMs = nil
                 self?.isChapterLoading = false
-                // build 27（倍速加固）：条目替换后 AVFoundation 将 rate 归零——
-                // 新条目就绪时按当前 speed 与播放态重放（暂停态不起播）。
-                self?.applyRate()
-                // 当前章已就绪，延迟预取后续章（整章下载），不再与起播抢资源。
-                self?.scheduleNextChapterPrefetch(delaySeconds: 8)
+                self?.currentItemReady = true
+                // 恢复进度 seek 延后到 readyToPlay 后串行执行：装载瞬间
+                // seek 会与起播 Range 请求并发，切回第一章恢复 02:32 时
+                // 最易互相取消成 -999。seek 完成前先压住 rate，避免从
+                // 章首闪播；完成后再按播放意图恢复速率。
+                if let self, let seekMs = self.pendingSeekMs,
+                   self.pendingSeekGeneration == loadGeneration {
+                    self.pendingSeekMs = nil
+                    self.player.rate = 0
+                    self.player.seek(
+                        to: CMTime(seconds: Double(seekMs) / 1000.0,
+                                   preferredTimescale: 1000),
+                        toleranceBefore: .zero, toleranceAfter: .zero
+                    ) { [weak self] _ in
+                        guard let self,
+                              self.isCurrentPlaybackLoad(loadGeneration) else { return }
+                        self.currentPositionMs = seekMs
+                        self.applyRate()
+                        self.updateNowPlaying()
+                    }
+                } else {
+                    // build 27（倍速加固）：条目替换后 AVFoundation 将 rate 归零——
+                    // 新条目就绪时按当前 speed 与播放态重放（暂停态不起播）。
+                    self?.applyRate()
+                }
+                // 只有当前章是本地文件才预取后续章；在线流播放全程禁止
+                // 整章预取并发，延迟 8 秒仍会中途抢流（真机 02:32 断流）。
+                if cachedFile != nil {
+                    self?.scheduleNextChapterPrefetch()
+                }
             } else if item.status == .failed {
                 // v2.1.7 · 付费章节优先：loader catch 已识别 PaidError 并置人话提示，
                 // 此处直接消费专用槽返回，不让 AVPlayer 的 -11800 诊断（含通用
@@ -1555,6 +1648,11 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
                     self?.playbackWatchdog?.cancel()
                     self?.playbackWatchdog = nil
                     self?.isChapterLoading = false
+                    self?.currentItemReady = false
+                    self?.playbackRequested = false
+                    self?.isPlaying = false
+                    self?.cancelBackgroundChapterDownloads()
+                    self?.updateDownloadPlaybackGate()
                     Task { @MainActor [weak self] in
                         guard self?.isCurrentPlaybackLoad(loadGeneration) == true else { return }
                         self?.playbackError = paidNotice
@@ -1573,6 +1671,8 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
                 self?.playbackWatchdog?.cancel()
                 self?.playbackWatchdog = nil
                 self?.isChapterLoading = false
+                self?.currentItemReady = false
+                self?.cancelBackgroundChapterDownloads()
                 // build 49 · 问题 1（TLS/网络错误未走镜像重试）：b48 的镜像
                 // 重试链只在 watchdog「取流停滞」形态触发；TLS 握手失败
                 //（NSURLErrorDomain -1200，真机《超清〈水-浒-传〉全86集》
@@ -1607,7 +1707,7 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
                     self?.recordLoaderMeta("请求被取消（-999）→ 自动重试一次（现解析直链）")
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.isCurrentPlaybackLoad(loadGeneration) else { return }
-                        self.loadCurrentChapter(startPosMs: self.launchStartPosMs,
+                        self.loadCurrentChapter(startPosMs: self.retryResumeMs(),
                                                 autoPlay: self.playbackRequested,
                                                 keepMirrorChain: true,
                                                 silentWrite: self.historyWriteSuppressed)
@@ -1679,6 +1779,9 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
                     diagnostic.append(networkMirrorNote)
                 }
                 let fullMessage = message + (diagnostic.isEmpty ? "" : " [诊断] " + diagnostic.joined(separator: " | "))
+                self?.playbackRequested = false
+                self?.isPlaying = false
+                self?.updateDownloadPlaybackGate()
                 Task { @MainActor [weak self] in
                     guard self?.isCurrentPlaybackLoad(loadGeneration) == true else { return }
                     self?.playbackError = fullMessage
@@ -1695,7 +1798,9 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         let startMs = Self.chapterStartMs(startPosMs: startPosMs,
                                            introSec: skipStore.intro(for: albumSource, albumId: albumId))
         if startMs > 0 {
-            player.seek(to: CMTime(seconds: Double(startMs) / 1000.0, preferredTimescale: 1000))
+            // 不在装载瞬间 seek：先记待恢复位置，readyToPlay 后串行 seek。
+            pendingSeekMs = startMs
+            pendingSeekGeneration = loadGeneration
         }
         // build 57 · 复检 P2-2：同上——当前位置对齐本次装载落点（含 0），
         // 使镜像重建的「实时位置」只可能是本章位置。进度条也从落点起显示。
@@ -1824,8 +1929,9 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
             guard let self, self.isChapterLoading, self.isCurrentChapterOwnerKey(uri) else { return }
             self.playbackWatchdog?.cancel()
             self.playbackWatchdog = nil
-            self.prefetchTask?.cancel()
+            self.cancelBackgroundChapterDownloads()
             self.playbackRequested = false
+            self.updateDownloadPlaybackGate()
             self.isChapterLoading = false
             self.isPlaying = false
             self.player.pause()
@@ -1892,10 +1998,7 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
             // 抑制态沿用本次装载的目标历史位置（applyPlan 语义不变），
             // 非抑制态用实时位置续播（不再退回章首）。判定收在纯函数里，
             // 生产与用例共用同一份实现。
-            let resumeMs = Self.mirrorRebuildStartMs(
-                suppressed: self.historyWriteSuppressed,
-                livePositionMs: self.currentPositionMs,
-                launchStartPosMs: self.launchStartPosMs)
+            let resumeMs = self.retryResumeMs()
             self.loadCurrentChapter(startPosMs: resumeMs, autoPlay: self.playbackRequested, keepMirrorChain: true,
                                     silentWrite: self.historyWriteSuppressed)
         }
@@ -2372,7 +2475,12 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
     /// AVPlayerItem，解析缓存若在则直接分流服务）。PlayerScreen 提示区接线。
     func retryCurrentChapter() {
         guard currentChapters.indices.contains(currentChapterIdx) else { return }
-        loadCurrentChapter(autoPlay: true)
+        // 手动重试强制现解析直链，并从失败断点续播，不复用旧直链/章首。
+        let ch = currentChapters[currentChapterIdx]
+        invalidateResolvedUrl(forKey: PlayUri.build(
+            src: currentAlbum?.source ?? "tingyou",
+            albumId: currentAlbum?.albumId ?? 0, chapterIdx: ch.index))
+        loadCurrentChapter(startPosMs: retryResumeMs(), autoPlay: true)
     }
 
     /// v1.4.3 · P0（取证 D）：播放失败人话文案——URLError 常见项映射；
@@ -2440,6 +2548,10 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         // 解除静默装载期的写历史抑制（放在 guard 之前：即便条目尚未就绪，收听意图已成立，
         // 之后的暂停 / 退页 / 周期拍都属真实收听，应当落历史）。
         releaseHistorySuppression()
+        if !currentChapterIsLocalFile {
+            cancelBackgroundChapterDownloads()
+        }
+        updateDownloadPlaybackGate()
         refreshNowPlayingArtwork()
         guard player.currentItem != nil else { return }
         if let lastPause, durationMs > 0 {
@@ -2462,6 +2574,10 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         if isPlaying { lastPause = Int64(Date().timeIntervalSince1970 * 1000) }
         player.pause()
         isPlaying = false
+        updateDownloadPlaybackGate()
+        if currentChapterIsLocalFile {
+            scheduleNextChapterPrefetch()
+        }
         settleListeningSession()
         // Bug 2：暂停立即落一次历史（保住最后进度）
         // build 55 · P1-2：不再在此处判 silentWrite——统一由 recordHistory 入口的
@@ -2547,6 +2663,18 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
 
     func seek(to positionMs: Int64) {
         lastPause = nil
+        if !currentItemReady {
+            // 条目未就绪时只记目标位置，readyToPlay 后串行 seek，
+            // 不与起播取流并发发 Range 请求。
+            let target = max(0, positionMs)
+            pendingSeekMs = target
+            loaderLock.lock()
+            pendingSeekGeneration = chapterLoadGeneration
+            loaderLock.unlock()
+            currentPositionMs = target
+            updateNowPlaying()
+            return
+        }
         let clamped = max(0, min(positionMs, durationMs))
         player.seek(to: CMTime(seconds: Double(clamped) / 1000.0, preferredTimescale: 1000))
         currentPositionMs = clamped
@@ -2628,6 +2756,8 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
             // 播放确实已停止（不是暂停），收听会话在此结算，避免「章末到退出」这段
             // 静默时间继续计入收听时长。
             settleListeningSession()
+            updateDownloadPlaybackGate()
+            scheduleNextChapterPrefetch()
             // build 57 · 复检 P2-3：章末必须落一次历史。此前只有 `isPlaying = false`，
             // 听完一章就退出时该章末位置不入库，只能靠 1s 周期拍 + 5s 节流兜底
             //（最坏丢约 5 秒），与「主动暂停必落库」语义不一致。
@@ -3037,8 +3167,9 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
 
     /// build 58 · 修复 1：缓存条目是否已超出时效（纯静态，生产与用例共用）。
     static func isCacheEntryExpired(_ entry: ResolvedPlayUrlEntry, nowMs: Int64) -> Bool {
-        guard ProxiedCdnHosts.needsProxy(URL(string: entry.url)?.host ?? "") else { return false }
-        return nowMs - entry.resolvedAtMs > biliSignedUrlCacheTTLMs
+        let ttl = ProxiedCdnHosts.needsProxy(URL(string: entry.url)?.host ?? "")
+            ? biliSignedUrlCacheTTLMs : directUrlCacheTTLMs
+        return nowMs - entry.resolvedAtMs > ttl
     }
 
     /// build 58 · 修复 2：**清除某章的解析缓存**（失败即淘汰）。
@@ -3086,8 +3217,8 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         let hasProxied = chain.candidates.contains {
             ProxiedCdnHosts.needsProxy(URL(string: $0)?.host ?? "")
         }
-        guard hasProxied else { return false }
-        return nowMs - chain.resolvedAtMs > biliSignedUrlCacheTTLMs
+        let ttl = hasProxied ? biliSignedUrlCacheTTLMs : directUrlCacheTTLMs
+        return nowMs - chain.resolvedAtMs > ttl
     }
 
     /// build 58 · 修复 3：该章本条目的解析窗口时刻（镜像重写条目时沿用，使
@@ -3126,6 +3257,8 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
 
     /// 启动追更只预取可用的免费章节，不影响播放状态。
     func cacheUpdate(_ album: Album, chapter: Chapter) async {
+        // 在线播放期间不做追更整章下载，避免与当前流并发。
+        guard !playbackRequested || currentChapterIsLocalFile else { return }
         let key = PlayUri.build(src: album.source, albumId: album.albumId, chapterIdx: chapter.index)
         guard ChapterAudioCache.shared.cachedFileURL(forKey: key) == nil,
               let repository = playbackRepository,
@@ -3138,6 +3271,11 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
     }
 
     private func scheduleNextChapterPrefetch(delaySeconds: Double = 0) {
+        // 在线章播放全程禁止整章预取；只有本地章、暂停或播完后才允许。
+        guard !playbackRequested || currentChapterIsLocalFile else {
+            cancelBackgroundChapterDownloads()
+            return
+        }
         prefetchTask?.cancel()
         // v2.4.2：弱网自适应——按当前镜像重试次数收缩预取窗口。
         let ahead = Self.prefetchAheadCount(
@@ -3154,7 +3292,8 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
             }
             guard let self, !Task.isCancelled else { return }
             for idx in range {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled,
+                      !self.playbackRequested || self.currentChapterIsLocalFile else { return }
                 let next = snapshot[idx]
                 let key = PlayUri.build(src: album.source, albumId: album.albumId,
                                         chapterIdx: next.index)
@@ -3173,7 +3312,9 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
                                        mirrors: Array(candidates.dropFirst()))
                     resolved = first
                 }
-                guard !Task.isCancelled, let remote = URL(string: resolved) else { continue }
+                guard !Task.isCancelled,
+                      !self.playbackRequested || self.currentChapterIsLocalFile,
+                      let remote = URL(string: resolved) else { return }
                 var request = URLRequest(url: remote)
                 Self.applyBiliCdnHeaders(to: &request, url: remote)
                 _ = await ChapterAudioCache.shared.prefetch(
