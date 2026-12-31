@@ -327,6 +327,7 @@ struct PlayerScreen: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("transcript_card")
     }
 
