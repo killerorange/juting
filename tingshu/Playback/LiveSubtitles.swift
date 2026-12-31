@@ -424,7 +424,8 @@ final class LiveSubtitleEngine: @unchecked Sendable {
                     self.setStatus("字幕取流失败，播放不受影响")
                     return
                 }
-                let params = AVMutableAudioMixInputParameters(trackID: track.trackID)
+                let params = AVMutableAudioMixInputParameters()
+                params.trackID = track.trackID
                 params.audioTapProcessor = tap
                 let mix = AVMutableAudioMix()
                 mix.inputParameters = [params]
@@ -567,9 +568,8 @@ private func subtitleTapInit(
 }
 
 private func subtitleTapFinalize(tap: MTAudioProcessingTap) {
-    if let storage = MTAudioProcessingTapGetStorage(tap) {
-        Unmanaged<SubtitleTapSink>.fromOpaque(storage).release()
-    }
+    let storage = MTAudioProcessingTapGetStorage(tap)
+    Unmanaged<SubtitleTapSink>.fromOpaque(storage).release()
 }
 
 private func subtitleTapPrepare(
@@ -577,7 +577,7 @@ private func subtitleTapPrepare(
     maxFrames: CMItemCount,
     processingFormat: UnsafePointer<AudioStreamBasicDescription>
 ) {
-    guard let storage = MTAudioProcessingTapGetStorage(tap) else { return }
+    let storage = MTAudioProcessingTapGetStorage(tap)
     Unmanaged<SubtitleTapSink>.fromOpaque(storage)
         .takeUnretainedValue()
         .prepare(format: processingFormat.pointee)
@@ -596,8 +596,8 @@ private func subtitleTapProcess(
     // 先取源音频保证播放链路原样通过，再旁路拷贝给字幕。
     let status = MTAudioProcessingTapGetSourceAudio(
         tap, numberFrames, bufferListInOut, flagsOut, nil, numberFramesOut)
-    guard status == noErr,
-          let storage = MTAudioProcessingTapGetStorage(tap) else { return }
+    guard status == noErr else { return }
+    let storage = MTAudioProcessingTapGetStorage(tap)
     Unmanaged<SubtitleTapSink>.fromOpaque(storage)
         .takeUnretainedValue()
         .process(bufferList: bufferListInOut, frames: Int(numberFramesOut.pointee))
