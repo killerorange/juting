@@ -98,6 +98,9 @@ final class ListeningTimeStore {
     /// 橘听收听统计照橘读：按书按天时长（listeningKey|yyyy-MM-dd → 毫秒），
     /// 算单书排行「本期时长」；从本版起记，此前只有按书累计。
     private let kBookDaily = "listening_book_daily_ms"
+    /// 按书按小时时长（listeningKey|yyyy-MM-dd-HH → 毫秒），删单书统计时
+    /// 精确扣减小时桶；此前无此记录的旧数据按天比例扣减兜底。
+    private let kBookHourly = "listening_book_hourly_ms"
     @ObservationIgnored private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) { self.defaults = defaults }
@@ -199,6 +202,14 @@ final class ListeningTimeStore {
             let bdKey = "\(bookKey)|\(today)"
             bookDaily[bdKey] = NSNumber(value: (bookDaily[bdKey]?.int64Value ?? 0) + ms)
             defaults.set(bookDaily, forKey: kBookDaily)
+            var bookHourly = defaults.dictionary(forKey: kBookHourly) as? [String: NSNumber] ?? [:]
+            let bhKey = "\(bookKey)|\(hourKey)"
+            bookHourly[bhKey] = NSNumber(value: (bookHourly[bhKey]?.int64Value ?? 0) + ms)
+            if bookHourly.count > 400 * 24 * 20 {
+                let cutoff = Self.dayKey(daysAgo: 400)
+                bookHourly = bookHourly.filter { String($0.key.suffix(13)) >= cutoff }
+            }
+            defaults.set(bookHourly, forKey: kBookHourly)
             if let bookTitle, !bookTitle.isEmpty {
                 var titles = defaults.dictionary(forKey: kBookTitle) as? [String: String] ?? [:]
                 titles[bookKey] = bookTitle
@@ -248,27 +259,129 @@ final class ListeningTimeStore {
         defaults.dictionary(forKey: kBookTitle) as? [String: String] ?? [:]
     }
 
-    /// 排行中隐藏的书（用户左滑删除统计后，历史已听集数仍保留）。
+    /// 排行中隐藏的书（用户左滑删除统计后隐藏，重新收听解除）。
     var hiddenBookKeys: Set<String> {
         Set(defaults.stringArray(forKey: kBookHidden) ?? [])
     }
 
-    /// 删除某书统计记录（按书时长 + 书名 + 排行隐藏）；总时长/按天历史
-    /// 与已听勾选不回溯扣减。
+    /// 删除某书统计记录：全量扣减（照橘读删记录归零口径）。
+    /// 该书时长从总时长、按天、按小时中移除；按书/按书按天/按书按小时
+    /// 记录删除并隐藏排行。已听集数由调用方清 ListeningLibrary。
+    /// 旧数据无按书按小时记录时，按该书按天时长在当天小时桶间比例扣减；
+    /// 按书按天上线前的残余时长在按天/按小时总量间比例扣减，保证总量归零口径。
     func removeBookStat(_ key: String) {
-        var hidden = hiddenBookKeys
-        hidden.insert(key)
-        defaults.set(Array(hidden), forKey: kBookHidden)
         var books = defaults.dictionary(forKey: kBookMs) as? [String: NSNumber] ?? [:]
+        var bookDaily = defaults.dictionary(forKey: kBookDaily) as? [String: NSNumber] ?? [:]
+        var bookHourly = defaults.dictionary(forKey: kBookHourly) as? [String: NSNumber] ?? [:]
+        let myDaily = bookDaily.filter { $0.key.hasPrefix("\(key)|") }
+        let myHourly = bookHourly.filter { $0.key.hasPrefix("\(key)|") }
+        let bookTotal = books[key]?.int64Value
+            ?? myDaily.values.reduce(Int64(0)) { $0 + $1.int64Value }
+
+        // 总时长
+        totalMs = max(0, totalMs - bookTotal)
+
+        // 按天：先按该书按天记录精确扣，残余比例扣
+        var daily = dailyMs
+        var dailyDeducted: Int64 = 0
+        for (bdKey, value) in myDaily {
+            let day = String(bdKey.dropFirst(key.count + 1))
+            let cut = min(daily[day] ?? 0, value.int64Value)
+            daily[day] = (daily[day] ?? 0) - cut
+            dailyDeducted += cut
+        }
+        Self.deductProportionally(&daily, amount: bookTotal - dailyDeducted)
+        daily = daily.filter { $0.value > 0 }
+        defaults.set(daily.mapValues { NSNumber(value: $0) }, forKey: kDaily)
+        // 今日时长与按天口径对齐
+        defaults.set(Self.todayKey(), forKey: kDay)
+        defaults.set(Int(daily[Self.todayKey()] ?? 0), forKey: kToday)
+        // 连续天数按扣减后的按天记录重算
+        let positiveDays = Set(daily.keys)
+        var streak = 0
+        var cursor = positiveDays.contains(Self.todayKey())
+            ? Self.todayKey() : Self.previousDayKey(after: Self.todayKey())
+        while positiveDays.contains(cursor) {
+            streak += 1
+            cursor = Self.previousDayKey(after: cursor)
+        }
+        defaults.set(streak, forKey: kStreak)
+        if let last = positiveDays.max() {
+            defaults.set(last, forKey: kLastListenDay)
+        } else {
+            defaults.removeObject(forKey: kLastListenDay)
+        }
+
+        // 按小时：先按该书按小时记录精确扣；未覆盖部分按天比例扣，
+        // 仍残余（按书按天上线前）全量比例扣。
+        var hourly = hourlyMs
+        var hourlyDeducted: Int64 = 0
+        var coveredByDay: [String: Int64] = [:]
+        for (bhKey, value) in myHourly {
+            let hour = String(bhKey.dropFirst(key.count + 1))
+            let cut = min(hourly[hour] ?? 0, value.int64Value)
+            hourly[hour] = (hourly[hour] ?? 0) - cut
+            hourlyDeducted += cut
+            coveredByDay[String(hour.prefix(10)), default: 0] += value.int64Value
+        }
+        for (bdKey, value) in myDaily {
+            let day = String(bdKey.dropFirst(key.count + 1))
+            let uncovered = value.int64Value - (coveredByDay[day] ?? 0)
+            if uncovered > 0 {
+                hourlyDeducted += Self.deductProportionally(
+                    &hourly, amount: uncovered,
+                    keys: hourly.keys.filter { $0.hasPrefix(day) })
+            }
+        }
+        Self.deductProportionally(&hourly, amount: bookTotal - hourlyDeducted)
+        hourly = hourly.filter { $0.value > 0 }
+        defaults.set(hourly.mapValues { NSNumber(value: $0) }, forKey: kHourly)
+
+        // 按书记录删除 + 排行隐藏（重新收听时 addSession 自动解除隐藏）
         books.removeValue(forKey: key)
         defaults.set(books, forKey: kBookMs)
         var titles = defaults.dictionary(forKey: kBookTitle) as? [String: String] ?? [:]
         titles.removeValue(forKey: key)
         defaults.set(titles, forKey: kBookTitle)
-        var bookDaily = defaults.dictionary(forKey: kBookDaily) as? [String: NSNumber] ?? [:]
         bookDaily = bookDaily.filter { !$0.key.hasPrefix("\(key)|") }
         defaults.set(bookDaily, forKey: kBookDaily)
+        bookHourly = bookHourly.filter { !$0.key.hasPrefix("\(key)|") }
+        defaults.set(bookHourly, forKey: kBookHourly)
+        var hidden = hiddenBookKeys
+        hidden.insert(key)
+        defaults.set(Array(hidden), forKey: kBookHidden)
         revision += 1
+    }
+
+    /// 从字典指定键（默认全部正值键）中按现有值比例扣减 amount，
+    /// 单键不扣成负数；返回实际扣减量。旧数据无明细时的总量兜底。
+    @discardableResult
+    static func deductProportionally(_ dict: inout [String: Int64],
+                                     amount: Int64,
+                                     keys: [String]? = nil) -> Int64 {
+        guard amount > 0 else { return 0 }
+        let targets = (keys ?? Array(dict.keys)).filter { (dict[$0] ?? 0) > 0 }
+        let total = targets.reduce(Int64(0)) { $0 + (dict[$1] ?? 0) }
+        guard total > 0 else { return 0 }
+        let cutTotal = min(amount, total)
+        var deducted: Int64 = 0
+        for (i, k) in targets.enumerated() {
+            let value = dict[k] ?? 0
+            let cut = i == targets.count - 1
+                ? min(value, cutTotal - deducted)
+                : min(value, cutTotal * value / total)
+            dict[k] = value - cut
+            deducted += cut
+        }
+        // 整数除法残差再逐键补扣
+        var rest = cutTotal - deducted
+        for k in targets where rest > 0 {
+            let cut = min(dict[k] ?? 0, rest)
+            dict[k] = (dict[k] ?? 0) - cut
+            deducted += cut
+            rest -= cut
+        }
+        return deducted
     }
 
     /// 橘听资料卡：累计收听天数（按天记录中时长 > 0 的天数）。
