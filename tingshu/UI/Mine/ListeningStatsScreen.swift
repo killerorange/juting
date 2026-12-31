@@ -18,8 +18,8 @@ struct ListeningTrendScreen: View {
     @State private var selectedBar: Int? = nil
     @State private var showAllBooks = false
     @State private var pendingDelete: BookStat? = nil
-    @State private var shareImage: UIImage? = nil
-    @State private var showSharePreview = false
+    // 分享图用 item 驱动 sheet：图片与呈现同一状态，避免 isPresented 先弹空 sheet 白屏。
+    @State private var shareItem: ShareImageItem? = nil
     @State private var refreshTick = 0
     @State private var avatarStore = ProfileAvatarStore.shared
 
@@ -119,20 +119,20 @@ struct ListeningTrendScreen: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
-                    shareImage = renderShareImage()
-                    showSharePreview = shareImage != nil
+                    if let image = renderShareImage() {
+                        shareItem = ShareImageItem(image: image)
+                    }
                 } label: {
                     Image(systemName: "square.and.arrow.up")
                 }
                 .accessibilityLabel("分享统计")
             }
         }
-        .sheet(isPresented: $showSharePreview) {
-            if let shareImage {
-                SharePreviewSheet(image: shareImage)
-                    .presentationDetents([.large])
-                    .presentationDragIndicator(.visible)
-            }
+        .sheet(item: $shareItem) { item in
+            SharePreviewSheet(image: item.image)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+                .presentationBackground(Color(uiColor: .systemGroupedBackground))
         }
         .alert("删除这本书的统计记录？",
                isPresented: Binding(get: { pendingDelete != nil },
@@ -554,13 +554,19 @@ private struct ShareCardView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("单书排行").font(.headline)
                     ForEach(Array(topBooks.enumerated()), id: \.element.id) { i, book in
-                        HStack {
-                            Text("\(i + 1). \(book.title)").lineLimit(1)
-                            Spacer()
+                        HStack(spacing: 12) {
+                            Text("\(i + 1). \(book.title)")
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             Text(ListeningTrendScreen.durationText(book.periodMs))
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .layoutPriority(1)
                         }
                         .font(.subheadline)
+                        .frame(height: 22)
                     }
                 }
             }
@@ -639,6 +645,12 @@ private struct SwipeDeleteRow<Content: View>: View {
         }
         .clipped()
     }
+}
+
+/// 分享图 sheet 的 item 包装：图片就绪才呈现，杜绝空 sheet 白屏。
+private struct ShareImageItem: Identifiable {
+    let id = UUID()
+    let image: UIImage
 }
 
 /// 分享预览页：先看大图，再保存或分享；预览与分享使用同一张渲染结果。
