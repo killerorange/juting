@@ -2,8 +2,8 @@ import SwiftUI
 import SwiftData
 import UIKit
 
-/// 橘听根界面：底栏三栏「书架 / 搜索 / 设置」，默认打开书架。
-/// 书架 = 收藏书籍；搜索 = 听友单源发现页（搜索/榜单/评书/小说分类）；
+/// 橘听根界面：底栏「书架 / 发现 / 设置」+ 右侧独立搜索圆圈，默认打开书架。
+/// 书架 = 收藏书籍；发现 = 榜单/评书/小说分段浏览；搜索圆圈 = 独立搜索页；
 /// 设置 = 听书历史、外观、缓存与关于。
 /// 液态玻璃只用控件层：iOS 26 原生 TabView 底栏 + 迷你播放条材质，
 /// 正文区保持简约，橙色单一强调。
@@ -18,20 +18,25 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             TabView(selection: $selectedTab) {
-                ShelfScreen()
-                    .tabItem { Label("书架", systemImage: "books.vertical") }
-                    .tag(0)
-
-                DiscoverScreen(
-                    onOpenAlbum: { _ in },
-                    onOpenPlayer: { showPlayer = true }
-                )
-                .tabItem { Label("搜索", systemImage: "magnifyingglass") }
-                .tag(1)
-
-                MineScreen()
-                    .tabItem { Label("设置", systemImage: "gearshape") }
-                    .tag(2)
+                Tab("书架", systemImage: "books.vertical", value: 0) {
+                    ShelfScreen()
+                }
+                Tab("发现", systemImage: "safari", value: 1) {
+                    DiscoverScreen(
+                        onOpenAlbum: { _ in },
+                        onOpenPlayer: { showPlayer = true }
+                    )
+                }
+                Tab("设置", systemImage: "gearshape", value: 2) {
+                    MineScreen()
+                }
+                Tab(value: 3, role: .search) {
+                    DiscoverScreen(
+                        mode: .search,
+                        onOpenAlbum: { _ in },
+                        onOpenPlayer: { showPlayer = true }
+                    )
+                }
             }
             .tint(.primary) // 苹果原生风格：底栏选中黑/白
 
@@ -64,7 +69,7 @@ struct ContentView: View {
             case HomeShortcuts.actionResume:
                 showPlayer = true
             case HomeShortcuts.actionSearch:
-                selectedTab = 1
+                selectedTab = 3
             default:
                 break
             }
