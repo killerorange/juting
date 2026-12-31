@@ -14,6 +14,16 @@ struct MiniPlayerBar: View {
         return !pm.currentAlbumTitle.isEmpty
     }
 
+    private var chapterLine: String {
+        guard let pm else { return "" }
+        if !pm.currentChapterTitle.isEmpty { return pm.currentChapterTitle }
+        let idx = pm.currentChapterIdx
+        if pm.currentChapters.indices.contains(idx) {
+            return pm.currentChapters[idx].title
+        }
+        return ""
+    }
+
     var body: some View {
         Group {
             if hasMedia {
@@ -36,7 +46,7 @@ struct MiniPlayerBar: View {
                                      ? pm!.currentAlbumTitle : "正在播放")
                                     .font(.system(size: 14, weight: .semibold))
                                     .lineLimit(1)
-                                Text(pm?.currentChapterTitle ?? "")
+                                Text(chapterLine)
                                     .font(.system(size: 12))
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
