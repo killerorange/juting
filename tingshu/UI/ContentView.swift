@@ -2,9 +2,9 @@ import SwiftUI
 import SwiftData
 import UIKit
 
-/// 橘听根界面：底栏只有「听书 / 我」两栏。
-/// 听书 = 听友单源发现页（搜索/榜单/评书/小说分类）；
-/// 我 = 书架、听书历史、外观、缓存与关于（书架入口收进我页）。
+/// 橘听根界面：底栏三栏「书架 / 搜索 / 我」，默认打开书架。
+/// 书架 = 收藏书籍；搜索 = 听友单源发现页（搜索/榜单/评书/小说分类）；
+/// 我 = 听书历史、外观、缓存与关于。
 /// 液态玻璃只用控件层：iOS 26 原生 TabView 底栏 + 迷你播放条材质，
 /// 正文区保持简约，橙色单一强调。
 struct ContentView: View {
@@ -18,16 +18,20 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             TabView(selection: $selectedTab) {
+                ShelfScreen()
+                    .tabItem { Label("书架", systemImage: "books.vertical") }
+                    .tag(0)
+
                 DiscoverScreen(
                     onOpenAlbum: { _ in },
                     onOpenPlayer: { showPlayer = true }
                 )
-                .tabItem { Label("听书", systemImage: "headphones") }
-                .tag(0)
+                .tabItem { Label("搜索", systemImage: "magnifyingglass") }
+                .tag(1)
 
                 MineScreen()
-                    .tabItem { Label("我", systemImage: "person.crop.circle") }
-                    .tag(1)
+                    .tabItem { Label("我", systemImage: "person") }
+                    .tag(2)
             }
             .tint(.orange)
 
@@ -60,7 +64,7 @@ struct ContentView: View {
             case HomeShortcuts.actionResume:
                 showPlayer = true
             case HomeShortcuts.actionSearch:
-                selectedTab = 0
+                selectedTab = 1
             default:
                 break
             }
