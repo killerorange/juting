@@ -275,6 +275,7 @@ struct PlayerScreen: View {
                     }
                 }
             }
+            .frame(height: 184)
             .onChange(of: currentIndex) { _, newIndex in
                 // 句子少时内容不满一屏，scrollTo 居中会把列表推偏留白。
                 if document.sentences.count > 8, let newIndex,
