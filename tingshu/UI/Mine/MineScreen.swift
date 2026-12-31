@@ -36,9 +36,6 @@ struct MineScreen: View {
                 }
 
                 Section("常用") {
-                    NavigationLink("书架") {
-                        ShelfScreen()
-                    }.accessibilityIdentifier("mine_shelf")
                     NavigationLink("听书历史") {
                         HistoryScreen()
                     }.accessibilityIdentifier("mine_history")
