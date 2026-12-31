@@ -45,7 +45,7 @@ struct SearchScreen: View {
             if !failedSources.isEmpty && !(results.isEmpty && isSearching) {
                 Text("以下音源本次搜索不可用：\(failedSources.joined(separator: "、"))")
                     .font(.caption)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(.secondary)
             }
             ForEach(results) { album in
                 NavigationLink {
