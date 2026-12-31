@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// 封面图（增强 5.2）：改为经 CoverImageCache（内存 + 20MB 磁盘 URLCache）加载，
+/// 封面图（增强 5.2）：改为经 CoverImageCache（内存 + 100MB 磁盘 URLCache）加载，
 /// 替代 AsyncImage 默认无磁盘缓存的行为。
 struct CoverImage: View {
     let url: String?
@@ -19,10 +19,16 @@ struct CoverImage: View {
         self.source = source
     }
 
+    private var memoryHit: UIImage? {
+        guard let url, let u = URL(string: url) else { return nil }
+        return CoverImageCache.shared.cached(for: u)
+    }
+
     var body: some View {
         Group {
-            if let image {
-                Image(uiImage: image)
+            // 内存命中优先（首帧即显示）；否则沿用上一张，列表刷新时不闪回占位图。
+            if let shown = memoryHit ?? image {
+                Image(uiImage: shown)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
             } else {
@@ -34,12 +40,23 @@ struct CoverImage: View {
             }
         }
         .task(id: url) {
-            image = nil
             tint?.wrappedValue = .accentColor
-            guard let url, let u = URL(string: url) else { return }
-            let loaded = await CoverImageCache.shared.image(for: u, source: source)
-            guard !Task.isCancelled else { return }
-            image = loaded
+            guard let url, let u = URL(string: url) else {
+                image = nil
+                return
+            }
+            // 失败后只要还在屏幕上，4 秒和 12 秒后各再试一轮。
+            var loaded: UIImage?
+            for delay: UInt64 in [0, 4, 12] {
+                if delay > 0 {
+                    do { try await Task.sleep(nanoseconds: delay * 1_000_000_000) }
+                    catch { return }
+                }
+                loaded = await CoverImageCache.shared.image(for: u, source: source)
+                guard !Task.isCancelled else { return }
+                image = loaded
+                if loaded != nil { break }
+            }
             if let tint, let cg = loaded?.cgImage {
                 var rgba = [UInt8](repeating: 0, count: 4)
                 rgba.withUnsafeMutableBytes { bytes in
