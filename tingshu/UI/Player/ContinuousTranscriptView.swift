@@ -202,13 +202,22 @@ final class ContinuousTranscriptScrollView: UIScrollView, UIScrollViewDelegate {
         canvas.frame = CGRect(origin: .zero, size: size)
         refresh()
     }
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if previousTraitCollection?.preferredContentSizeCategory != traitCollection.preferredContentSizeCategory {
+            layoutDirty = true
+            followedLine = nil
+            setNeedsLayout()
+        }
+    }
     private func rebuildLayout() {
         let previousRows = rows
         let sameWidth = layoutWidth == bounds.width
         layoutDirty = true
         cancelMovement(keepCorrections: sameWidth)
         layoutWidth = bounds.width; layoutDirty = false
-        fontSize = min(48, max(36, 36 + (bounds.width - 600) * 0.035)).rounded()
+        let baseSize = min(48, max(36, 36 + (bounds.width - 600) * 0.035)).rounded()
+        fontSize = UIFontMetrics(forTextStyle: .title1).scaledValue(for: baseSize, compatibleWith: traitCollection)
         let font = UIFont.systemFont(ofSize: fontSize, weight: .bold)
         let text = NSMutableAttributedString(string: "")
         glyphs.removeAll(keepingCapacity: true); sentenceRanges.removeAll(keepingCapacity: true)
