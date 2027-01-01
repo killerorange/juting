@@ -969,8 +969,7 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
     /// 修复：所有此类事件汇聚到本入口，按当前 speed 与播放态重放 player.rate；
     /// 暂停态不强制起播（guard isPlaying）。
     private func applyRate() {
-        guard isPlaying else { return }
-        player.rate = speed
+        if isPlaying { player.rate = speed }
         updateNowPlaying()
     }
 
@@ -1277,6 +1276,12 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
                   event.positionTime < Double(Int64.max) / 1000 else { return }
             player.seek(to: Int64(event.positionTime * 1000))
         }
+        center.changePlaybackRateCommand.supportedPlaybackRates = Self.speedPresets.map { NSNumber(value: $0) }
+        register(center.changePlaybackRateCommand) { player, event in
+            guard let event = event as? MPChangePlaybackRateCommandEvent,
+                  event.playbackRate.isFinite else { return }
+            player.speed = event.playbackRate
+        }
         center.skipForwardCommand.isEnabled = false
         center.skipBackwardCommand.isEnabled = false
         updateNowPlaying()
@@ -1303,7 +1308,7 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
             }
             self.updateNowPlaying()
             self.checkOutroSkip()
-            self.recordHistory() // Bug 2：进度节流落库（~5s 一次）
+            if self.isPlaying { self.recordHistory() } // Paused clocks must not keep writing the library.
             self.settleListeningPeriodically() // 收听时长 15s 周期结算，统计实时涨
         }
     }
@@ -2736,6 +2741,7 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
     /// 退后台/失活/终止前先结算；仍在后台播放则起点推进到现在继续记账，
     /// 周期结算在后台照常跑。强杀不发通知时最多丢一个周期（15 秒）。
     private func settleListeningForLifecycle() {
+        saveProgress()
         let wasPlaying = isPlaying && listenStartMs > 0
         settleListeningSession()
         if wasPlaying {
@@ -2789,6 +2795,7 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
             loaderLock.unlock()
             currentPositionMs = target
             updateNowPlaying()
+            recordHistory(force: true, positionMs: target)
             return
         }
         let clamped = max(0, min(positionMs, durationMs))
@@ -2796,6 +2803,7 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         player.seek(to: CMTime(seconds: Double(clamped) / 1000.0, preferredTimescale: 1000))
         currentPositionMs = clamped
         updateNowPlaying()
+        recordHistory(force: true, positionMs: clamped)
     }
 
     func seekRelative(_ deltaMs: Int64) {
@@ -2997,6 +3005,8 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
     // MARK: - Bug 2 历史落库 + 增强 5.3 预取实现
 
     /// 历史落库：force=true 立即写（起播/切章/暂停）；否则按 ~5s 节流（进度观察器 1s 调用）
+    func saveProgress() { recordHistory(force: true) }
+
     private func recordHistory(force: Bool = false, positionMs: Int64? = nil) {
         // build 55 · P1-2：**唯一闸门**。静默装载后（用户还没真正开始播放）所有自动
         // 落历史通道都在这里被拦下：装载瞬间两点（force:true）、pause()、deinit、
@@ -3014,6 +3024,17 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         let ch = currentChapters[currentChapterIdx]
         let pos = positionMs ?? currentPositionMs
         let dur = durationMs
+        do {
+            // Clearing history must not be undone by a late checkpoint from
+            // the same playback session (the repository has the same rule).
+            let cleared = ListeningLibrary.shared.historyClearedAt
+            if cleared.map({ historySessionStartedAt > $0 }) ?? true {
+                try PlaybackCheckpoint(album: album, chapterIndex: ch.index, chapterTitle: ch.title,
+                    positionMs: max(0, pos), durationMs: max(0, dur), updatedAt: now).save()
+            }
+        } catch {
+            DiagLog.mark(self, "progress checkpoint failed: \(error.localizedDescription)")
+        }
         // build 19 P1-2：不再直接 spawn 无序 Task，改为入队串行排水（只保留最新）
         enqueueHistory(PendingHistoryWrite(album: album, chapter: ch, positionMs: pos, durationMs: dur,
                                            sessionStartedAt: historySessionStartedAt))
