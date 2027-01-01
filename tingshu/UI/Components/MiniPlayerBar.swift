@@ -1,12 +1,15 @@
 import SwiftUI
 
-/// 迷你播放栏（v1.3.0，参照 Coda PlayerBar 胶囊条改造，AGPL-3.0）：
-/// 悬浮圆角玻璃条，左小封面、中间书名+章节、右上一章/暂停播放/下一章，
-/// 尺寸照 Coda IOSMiniPlayerBar：条高 52、封面 40、按钮 36/图标 20、无进度线；
-/// 点条身展开播放页。搜索页/选择模式隐藏规则在 ContentView 保留。
+/// 迷你播放栏直接移植 Coda IOSMiniPlayerBar（legacyOverlay 形态，AGPL-3.0）：
+/// 悬浮玻璃胶囊，trackSummary（封面 40 圆角 6 阴影 0.15/4/1 + 书名
+/// subheadline semibold + 章节 caption secondary，spacing 10/1）整块
+/// 点按展开；右上一章/暂停播放/下一章（按钮 36、图标 20 semibold）；
+/// HStack spacing 10、padding h12 v6（条高 52）、无进度线；
+/// 上滑展开阈值照 NowPlayingPresentationMetrics（28 / 预测 72）；
+/// 外边距 12（FloatingChrome.horizontalMargin）。数据绑定换橘听，
+/// 长按菜单为橘听保留功能。搜索页/选择模式隐藏规则在 ContentView。
 struct MiniPlayerBar: View {
     @Environment(\.appContainer) private var container
-    @Environment(\.colorScheme) private var colorScheme
     let onTap: () -> Void
 
     private var pm: PlaybackManager? { container?.playbackManager }
@@ -31,31 +34,33 @@ struct MiniPlayerBar: View {
                 ZStack(alignment: .bottom) {
                     HStack(spacing: 10) {
                         Button(action: onTap) {
-                            CoverImage(url: pm?.coverUrl, size: 40,
-                                       source: pm?.currentAlbum?.source)
-                                .clipShape(RoundedRectangle(
-                                    cornerRadius: 6, style: .continuous))
-                                .shadow(color: .black.opacity(0.15),
-                                        radius: 4, y: 1)
+                            HStack(spacing: 10) {
+                                CoverImage(url: pm?.coverUrl, size: 40,
+                                           source: pm?.currentAlbum?.source)
+                                    .clipShape(RoundedRectangle(
+                                        cornerRadius: 6, style: .continuous))
+                                    .shadow(color: .black.opacity(0.15),
+                                            radius: 4, y: 1)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(pm?.currentAlbumTitle.isEmpty == false
+                                         ? pm!.currentAlbumTitle : "正在播放")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(chapterLine)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity,
+                                       alignment: .leading)
+                            }
+                            .contentShape(Rectangle())
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("打开播放页")
-
-                        Button(action: onTap) {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(pm?.currentAlbumTitle.isEmpty == false
-                                     ? pm!.currentAlbumTitle : "正在播放")
-                                    .font(.subheadline.weight(.semibold))
-                                    .lineLimit(1)
-                                Text(chapterLine)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+                        .accessibilityHint("打开正在播放")
 
                         transportButton("backward.fill", label: "上一章",
                                         identifier: "mini_previous_chapter") {
@@ -90,8 +95,11 @@ struct MiniPlayerBar: View {
 
                 }
                 .simultaneousGesture(
-                    DragGesture().onEnded {
-                        if $0.translation.height < -24 { onTap() }
+                    DragGesture(minimumDistance: 8).onEnded { value in
+                        if value.translation.height < -28
+                            || value.predictedEndTranslation.height < -72 {
+                            onTap()
+                        }
                     })
                 .contextMenu {
                     if let album = pm?.currentAlbum,
@@ -117,11 +125,7 @@ struct MiniPlayerBar: View {
                         Button(ListeningLibrary.rate(s)) { pm?.speed = s }
                     }
                 }
-                .background(colorScheme == .dark
-                            ? Color(white: 0.16) : .white,
-                            in: Capsule())
-                .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.14),
-                        radius: 14, y: 4)
+                .glassCapsule(interactive: true)
                 .padding(.horizontal, 12) // Coda FloatingChrome.horizontalMargin
             }
         }
