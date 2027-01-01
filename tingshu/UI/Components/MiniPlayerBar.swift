@@ -2,7 +2,7 @@ import SwiftUI
 
 /// 迷你播放栏（v1.3.0，参照 Coda PlayerBar 胶囊条改造，AGPL-3.0）：
 /// 悬浮圆角玻璃条，左小封面、中间书名+章节、右上一章/暂停播放/下一章，
-/// 底部一条细进度线（Coda AppleMusicCapsuleScrubber 同思路）；
+/// 尺寸照 Coda IOSMiniPlayerBar：条高 52、封面 40、按钮 36/图标 20、无进度线；
 /// 点条身展开播放页。搜索页/选择模式隐藏规则在 ContentView 保留。
 struct MiniPlayerBar: View {
     @Environment(\.appContainer) private var container
@@ -29,14 +29,14 @@ struct MiniPlayerBar: View {
         Group {
             if hasMedia {
                 ZStack(alignment: .bottom) {
-                    HStack(spacing: 12) {
+                    HStack(spacing: 10) {
                         Button(action: onTap) {
-                            CoverImage(url: pm?.coverUrl, size: 48,
+                            CoverImage(url: pm?.coverUrl, size: 40,
                                        source: pm?.currentAlbum?.source)
                                 .clipShape(RoundedRectangle(
-                                    cornerRadius: 10, style: .continuous))
-                                .shadow(color: .black.opacity(0.14),
-                                        radius: 3, y: 1)
+                                    cornerRadius: 6, style: .continuous))
+                                .shadow(color: .black.opacity(0.15),
+                                        radius: 4, y: 1)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("打开播放页")
@@ -45,10 +45,10 @@ struct MiniPlayerBar: View {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(pm?.currentAlbumTitle.isEmpty == false
                                      ? pm!.currentAlbumTitle : "正在播放")
-                                    .font(.system(size: 16, weight: .semibold))
+                                    .font(.subheadline.weight(.semibold))
                                     .lineLimit(1)
                                 Text(chapterLine)
-                                    .font(.system(size: 13))
+                                    .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             }
@@ -72,8 +72,8 @@ struct MiniPlayerBar: View {
                                   ? "arrow.clockwise"
                                   : (pm?.isPlaying ?? false)
                                       ? "pause.fill" : "play.fill")
-                                .font(.system(size: 24))
-                                .frame(width: 44, height: 48)
+                                .font(.system(size: 20, weight: .semibold))
+                                .frame(width: 36, height: 36)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -84,15 +84,10 @@ struct MiniPlayerBar: View {
                             pm?.nextChapter()
                         }
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.top, 9)
-                    .padding(.bottom, 11)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .frame(height: 52)
 
-                    if let pm {
-                        MiniProgressLine(pm: pm)
-                            .padding(.horizontal, 14)
-                            .padding(.bottom, 3)
-                    }
                 }
                 .simultaneousGesture(
                     DragGesture().onEnded {
@@ -127,7 +122,7 @@ struct MiniPlayerBar: View {
                             in: Capsule())
                 .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.14),
                         radius: 14, y: 4)
-                .padding(.horizontal, 16) // Coda playerBarHorizontalMargin
+                .padding(.horizontal, 12) // Coda FloatingChrome.horizontalMargin
             }
         }
     }
@@ -137,36 +132,12 @@ struct MiniPlayerBar: View {
                                  action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 19))
-                .frame(width: 42, height: 48)
+                .font(.system(size: 20, weight: .semibold))
+                .frame(width: 36, height: 36)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
         .accessibilityIdentifier(identifier)
-    }
-}
-
-/// 底部细进度线（隔离 1Hz 刷新，不牵连整条玻璃重绘）。
-private struct MiniProgressLine: View {
-    let pm: PlaybackManager
-    var body: some View {
-        GeometryReader { geo in
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Color.primary.opacity(0.14))
-                Capsule()
-                    .fill(Color.primary.opacity(0.75))
-                    .frame(width: geo.size.width * fraction)
-            }
-        }
-        .frame(height: 2.5)
-        .accessibilityHidden(true)
-    }
-
-    private var fraction: CGFloat {
-        guard pm.durationMs > 0 else { return 0 }
-        return CGFloat(max(0, min(1,
-            Double(pm.currentPositionMs) / Double(pm.durationMs))))
     }
 }
