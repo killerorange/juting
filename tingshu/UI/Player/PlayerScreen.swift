@@ -105,8 +105,16 @@ struct PlayerScreen: View {
 
     var body: some View {
         GeometryReader { geo in
+            // geo.size 是安全区尺寸；背景须加回上下安全区才是全屏尺寸，
+            // 否则固定高度的背景锚在屏幕顶、底部留一条黑带（真机实测）。
+            // Coda backdrop 同理靠全屏尺寸铺满，前景仍在安全区内布局。
+            let fullSize = CGSize(
+                width: geo.size.width + geo.safeAreaInsets.leading
+                    + geo.safeAreaInsets.trailing,
+                height: geo.size.height + geo.safeAreaInsets.top
+                    + geo.safeAreaInsets.bottom)
             ZStack(alignment: .top) {
-                blurredBackground(size: geo.size)
+                blurredBackground(size: fullSize)
                     .ignoresSafeArea()
                 portraitLayout(size: geo.size)
                 dismissIndicator
