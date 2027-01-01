@@ -147,7 +147,10 @@ actor AlbumRepository: PlaybackHistoryRecording {
             let fd = FetchDescriptor<HistoryModel>(
                 predicate: #Predicate { $0.src == src && $0.albumId == albumId })
             for m in (try? ctx.fetch(fd)) ?? [] { ctx.delete(m) }
-            do { try ctx.save() } catch {
+            do {
+                try ctx.save()
+                PlaybackCheckpoint.discard(bookKey: "\(src):\(albumId)")
+            } catch {
                 // 落库失败不允许静默（同仓库既有约定）
                 print("deleteHistory save failed [\(src)|\(albumId)]: \(error)")
             }
@@ -171,6 +174,7 @@ actor AlbumRepository: PlaybackHistoryRecording {
             do { try ctx.save() }
             catch { ctx.rollback(); throw error }
             library.clearHistory(keeping: shelf)
+            PlaybackCheckpoint.discard()
             return count
         }
     }
