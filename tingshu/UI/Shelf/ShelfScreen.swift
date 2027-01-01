@@ -40,6 +40,11 @@ private struct ShelfLibraryContent: View {
     @State private var saveError = false
     @State private var playFailed = false
     @State private var playRequest = UUID()
+    @StateObject private var coverPrefetch = CoverPrefetchWindow()
+    @Environment(\.coverPrefetchEnabled) private var coverPrefetchEnabled
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @ScaledMetric(relativeTo: .body) private var rowArtworkSize: CGFloat = 48
     private let settings = UserDefaults.standard
 
     private var visibleBooks: [FavoriteModel] {
@@ -59,6 +64,10 @@ private struct ShelfLibraryContent: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .onScrollVisibilityChange(threshold: 0.1) { visible in
+            coverPrefetch.visibility(id: key, isVisible: visible)
+        }
+        .onDisappear { coverPrefetch.visibility(id: key, isVisible: false) }
         .contextMenu {
             Button {
                 continueListening(book, history: history)
@@ -141,6 +150,12 @@ private struct ShelfLibraryContent: View {
             ContentUnavailableView("还没有收藏", systemImage: "books.vertical", description: Text("去「搜索」找书，在播放器点星星收藏到书架"))
         } else {
             GeometryReader { geometry in
+                let side = grid ? (sizeClass == .compact ? max(1, (geometry.size.width - 48) / 2) : 178)
+                    : min(rowArtworkSize, 72)
+                let configuration = CoverPrefetchWindow.Configuration(
+                    items: books.map { CoverPrefetchItem($0.toAlbum()) },
+                    pixels: CoverImageCache.pixelLimit(for: Double(side * displayScale)),
+                    enabled: coverPrefetchEnabled)
                 ScrollView {
                     Group {
                         if grid {
@@ -160,6 +175,8 @@ private struct ShelfLibraryContent: View {
                     .padding(.horizontal, grid ? 16 : 8).padding(.top, 8).padding(.bottom, 108)
                     .frame(maxWidth: .infinity, minHeight: geometry.size.height, alignment: .top)
                 }
+                .task(id: configuration) { coverPrefetch.configure(configuration) }
+                .onDisappear { coverPrefetch.suspend() }
             }
         }
     }
