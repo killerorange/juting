@@ -178,7 +178,7 @@ struct AlbumScreen: View {
                             if isSelectingForDownload {
                                 exitDownloadSelection()
                             } else {
-                                withAnimation(.easeInOut(duration: 0.25)) {
+                                withAnimation(CodaPageMotion.standard) {
                                     isSelectingForDownload = true
                                 }
                             }
@@ -321,7 +321,7 @@ struct AlbumScreen: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(.easeInOut(duration: 0.25), value: isSelectingForDownload)
+        .animation(CodaPageMotion.standard, value: isSelectingForDownload)
         // 选择模式隐藏迷你播放条（播放不断），退出恢复；页面被推走/返回
         // 时按当前模式同步，避免迷你条该隐不隐、该回不回。
         .onChange(of: isSelectingForDownload) { _, selecting in
@@ -398,7 +398,7 @@ struct AlbumScreen: View {
         }
         didScrollToCurrent = true
         DispatchQueue.main.async {
-            withAnimation {
+            withAnimation(CodaPageMotion.standard) {
                 proxy.scrollTo(plan.chapter.chapterId, anchor: .center)
             }
         }
@@ -444,7 +444,7 @@ struct AlbumScreen: View {
         selectedGroup = ChapterRanges.group(of: pos, total: chapters.count)
         didScrollToCurrent = true
         DispatchQueue.main.async {
-            withAnimation {
+            withAnimation(CodaPageMotion.standard) {
                 proxy.scrollTo(playing.chapterId, anchor: .center)
             }
         }
@@ -597,7 +597,7 @@ struct AlbumScreen: View {
     }
 
     private func exitDownloadSelection() {
-        withAnimation(.easeInOut(duration: 0.25)) {
+        withAnimation(CodaPageMotion.standard) {
             isSelectingForDownload = false
         }
         // 等操作条滑出动画结束再清计数，避免「已选 N」在动画中跳变 0；
