@@ -900,6 +900,7 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
 
     var isPlaying: Bool = false {
         didSet {
+            CoverImagePrefetchPolicy.shared.setPlaybackActive(isPlaying)
             if oldValue != isPlaying { updateNowPlaying() }
         }
     }
@@ -1408,21 +1409,14 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         nowPlayingArtwork = nil
         artworkCoverUrl = coverUrl
         updateNowPlaying()
-        if let hit = CoverImageCache.shared.cached(for: url) {
+        let source = currentAlbum?.source
+        if let hit = CoverImageCache.shared.cached(for: url, source: source, pixelSize: 1024) {
             setNowPlayingArtwork(hit, for: coverUrl)
             return
         }
-        let source = currentAlbum?.source
         artworkLoadTask = Task { [weak self] in
-            var loaded: UIImage?
-            for delay: UInt64 in [0, 4, 12] {
-                if delay > 0 {
-                    do { try await Task.sleep(nanoseconds: delay * 1_000_000_000) }
-                    catch { return }
-                }
-                loaded = await CoverImageCache.shared.image(for: url, source: source)
-                if loaded != nil || Task.isCancelled { break }
-            }
+            let loaded = await CoverImageCache.shared.image(for: url, source: source,
+                pixelSize: 1024, priority: .playback)
             await MainActor.run { [weak self] in
                 guard let self, !Task.isCancelled, self.coverUrl == coverUrl else { return }
                 self.artworkLoadTask = nil
@@ -1438,7 +1432,7 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
 
     private func setNowPlayingArtwork(_ image: UIImage, for coverUrl: String) {
         guard self.coverUrl == coverUrl else { return }
-        // boundsSize 用图实际尺寸（缓存层已缩至长边 600px）；requestHandler
+        // boundsSize 用图实际尺寸（播放器请求长边 1024px）；requestHandler
         // 可能在任意线程被系统调用，只返回捕获的不可变 UIImage，线程安全。
         let size = image.size
         nowPlayingArtwork = MPMediaItemArtwork(boundsSize: size) { _ in image }
