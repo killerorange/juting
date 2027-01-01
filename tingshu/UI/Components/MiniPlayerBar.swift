@@ -19,11 +19,12 @@ struct MiniPlayerBar: View {
     @Environment(\.appContainer) private var container
     let onTap: () -> Void
     var presentation: Presentation = .legacyOverlay
+    var transitionNamespace: Namespace.ID? = nil
 
     private var pm: PlaybackManager? { container?.playbackManager }
     private var hasMedia: Bool {
         guard let pm else { return false }
-        return !pm.currentAlbumTitle.isEmpty
+        return pm.currentAlbum != nil && !pm.currentChapters.isEmpty
     }
 
     private var chapterLine: String {
@@ -106,13 +107,13 @@ struct MiniPlayerBar: View {
                     }
                     .padding(.horizontal, presentation.isInline ? 8 : 12)
                     .padding(.vertical, presentation.isInline ? 3 : 6)
-                    .frame(height: presentation.drawsBackground ? 52 : nil)
+                    .frame(maxWidth: .infinity)
 
                 }
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 8).onEnded { value in
-                        if hasMedia, value.translation.height < -28
-                            || value.predictedEndTranslation.height < -72 {
+                        if hasMedia && (value.translation.height < -28
+                            || value.predictedEndTranslation.height < -72) {
                             onTap()
                         }
                     })
@@ -141,6 +142,8 @@ struct MiniPlayerBar: View {
                     }
                 }
                 .modifier(MiniBarBackground(draws: presentation.drawsBackground))
+                .modifier(MiniPlayerTransitionSource(namespace: transitionNamespace))
+                .padding(.horizontal, presentation.drawsBackground ? 12 : 0)
     }
 
     private func transportButton(_ symbol: String, label: String,
@@ -163,12 +166,42 @@ struct MiniPlayerBar: View {
 /// legacyOverlay 自绘玻璃胶囊 + 外边距 12（Coda FloatingChrome.horizontalMargin）；
 /// 系统 accessory 态容器与边距由系统给，不再自绘（与 Coda 一致）。
 private struct MiniBarBackground: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
     let draws: Bool
     func body(content: Content) -> some View {
         if draws {
-            content.glassCapsule(interactive: true).padding(.horizontal, 12)
+            surface(content)
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.09), radius: 12, y: 4)
         } else {
             content
         }
+    }
+}
+
+/// Coda FloatingGlassSurface: no additional tint or border around the mini bar.
+private extension MiniBarBackground {
+    @ViewBuilder
+    func surface(_ content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular.interactive(), in: Capsule())
+        } else {
+            content.background(.ultraThinMaterial, in: Capsule()).clipShape(Capsule())
+        }
+    }
+}
+
+private struct MiniPlayerTransitionSource: ViewModifier {
+    let namespace: Namespace.ID?
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let namespace {
+            if #available(iOS 26.0, *) {
+                content.matchedTransitionSource(id: "nowPlayingSurface", in: namespace)
+            } else {
+                content.matchedTransitionSource(id: "nowPlayingSurface", in: namespace) {
+                    $0.clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+                }
+            }
+        } else { content }
     }
 }
