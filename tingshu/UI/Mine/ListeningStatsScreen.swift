@@ -91,7 +91,7 @@ struct ListeningTrendScreen: View {
                                     in: RoundedRectangle(cornerRadius: 24))
                         if ranking.count > 5 {
                             Button(showAllBooks ? "收起" : "展开全部（共 \(ranking.count) 本）") {
-                                withAnimation { showAllBooks.toggle() }
+                                withAnimation(CodaPageMotion.standard) { showAllBooks.toggle() }
                             }
                             .font(.subheadline)
                             .frame(maxWidth: .infinity)
@@ -795,7 +795,7 @@ private struct SharePreviewSheet: View {
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
-            .animation(.easeInOut(duration: 0.25), value: didSave)
+            .animation(CodaPageMotion.standard, value: didSave)
             .alert("保存失败", isPresented: Binding(
                 get: { saveError != nil },
                 set: { if !$0 { saveError = nil } }
