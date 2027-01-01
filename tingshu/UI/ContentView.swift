@@ -83,11 +83,17 @@ struct ContentView: View {
             }
         }
         .task {
+            // Let the shelf shell mount before optional restore/prewarm work.
+            await Task.yield()
+            guard !Task.isCancelled else { return }
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
                let container {
+                container.appIconStore.restore()
+                HomeShortcuts.refresh(lastAlbumTitle: nil)
+                Task.detached(priority: .utility) { TingYouApp.ensureDocumentsPlaceholder() }
                 container.shelfUpdates.startIfNeeded(container: container)
-                // 后台预热发现页，不阻塞首屏、无就绪信号等待。
-                Task { await LaunchPreloader.run(container: container) }
+                // Discovery owns its load when first visited; no launch-time
+                // rank/image prewarm competes with the shelf's first frame.
             }
             guard !didRestoreOnLaunch else { return }
             didRestoreOnLaunch = true
@@ -103,9 +109,10 @@ struct ContentView: View {
     private func restoreLastSession() async {
         guard let container else { return }
         let ctx = container.modelContainer.mainContext
-        let descriptor = FetchDescriptor<HistoryModel>(
+        var descriptor = FetchDescriptor<HistoryModel>(
             predicate: HistoryModel.visibleHistory,
             sortBy: [SortDescriptor(\.updatedAt, order: .reverse)])
+        descriptor.fetchLimit = 1
         guard let latest = try? ctx.fetch(descriptor).first else { return }
         let clearedAt = ListeningLibrary.shared.historyClearedAt
 
@@ -116,10 +123,12 @@ struct ContentView: View {
             updatedAt: nil, playCount: nil, available: true,
             source: latest.src, detailPath: latest.detailPath
         )
+        guard container.playbackManager.currentAlbum == nil else { return }
         // 进入即显示：先用历史记录同步种子迷你条（书名/封面/章节），
         // 目录网络拉取完成后再 prepareQueue 无缝接管，不等恢复才浮现。
         container.playbackManager.seedRestoredMiniPlayer(
             album: album, chapterTitle: latest.chapterTitle)
+        PlayerArtworkStore.shared.restore(url: latest.coverUrl, source: latest.src)
         let router = container.sourceRouter
         let planner = HistoryResumePlanner(fetchChapters: { src, albumId, detailPath in
             // sourceRouter 为非可选值（CI 编译错误修正：guard let 不成立），直接使用
