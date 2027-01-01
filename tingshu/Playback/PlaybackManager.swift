@@ -440,6 +440,8 @@ private final class ProxyStreamSessionDelegate: NSObject, URLSessionDataDelegate
 @Observable
 final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoaderDelegate {
     private let player = AVPlayer()
+    @ObservationIgnored private var remoteTargets: [(MPRemoteCommand, Any)] = []
+    @ObservationIgnored private var audioSessionError: String?
     /// 边听边看字幕引擎（tap 旁路取 PCM 识别，不改播放/取流链路）。
     @ObservationIgnored let subtitles = LiveSubtitleEngine()
     /// 真实播放地址解析器（P0-1：占位 URI 经 AVAssetResourceLoaderDelegate 惰性解析）
@@ -1188,7 +1190,9 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
                       let optionsRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt
                 else { return }
                 if Self.shouldResumeAfterInterruption(typeRaw: Int(typeRaw), optionsRaw: Int(optionsRaw)) {
+                    self.setupAudioSession()
                     self.applyRate()
+                    self.refreshSystemNowPlaying()
                 }
             }
             .store(in: &cancellables)
@@ -1201,57 +1205,76 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
                 .sink { [weak self] _ in self?.settleListeningForLifecycle() }
                 .store(in: &cancellables)
         }
+        for name in [AVAudioSession.mediaServicesWereResetNotification,
+                     UIApplication.didBecomeActiveNotification] {
+            NotificationCenter.default.publisher(for: name)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] note in
+                    guard let self else { return }
+                    if note.name == AVAudioSession.mediaServicesWereResetNotification {
+                        self.setupNowPlaying()
+                    }
+                    if self.isPlaying {
+                        self.setupAudioSession()
+                        self.applyRate()
+                        self.refreshSystemNowPlaying()
+                    }
+                }
+                .store(in: &cancellables)
+        }
     }
 
     private func setupAudioSession() {
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [.allowAirPlay, .allowBluetooth])
+            // Coda PlayerService.setSessionCategory(mixing:false): long-form audio,
+            // no mixing. Do not replace this with ambient/default routing policy.
+            if session.category != .playback || session.routeSharingPolicy != .longFormAudio {
+                try session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
+            }
             try session.setActive(true)
+            audioSessionError = nil
         } catch {
-            print("AudioSession setup error: \(error)")
+            audioSessionError = error.localizedDescription
         }
     }
 
     private func setupNowPlaying() {
+        // Own only our registrations; repeated media-service recovery cannot
+        // multiply handlers or remove another component's remote commands.
+        for (command, token) in remoteTargets { command.removeTarget(token) }
+        remoteTargets.removeAll()
+        let center = MPRemoteCommandCenter.shared()
+        func register(_ command: MPRemoteCommand,
+                      action: @escaping (PlaybackManager, MPRemoteCommandEvent) -> Void) {
+            command.isEnabled = true
+            let token = command.addTarget { [weak self] event in
+                guard self != nil else {
+                    return .noActionableNowPlayingItem
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.currentAlbum != nil, !self.currentChapters.isEmpty else { return }
+                    action(self, event)
+                }
+                return .success
+            }
+            remoteTargets.append((command, token))
+        }
+        // Coda NowPlayingManager.attach: play / pause / toggle / previous / next / seek.
+        register(center.playCommand) { player, _ in player.play() }
+        register(center.pauseCommand) { player, _ in player.pause() }
+        register(center.togglePlayPauseCommand) { player, _ in player.togglePlayPause() }
+        register(center.previousTrackCommand) { player, _ in player.previousChapter() }
+        register(center.nextTrackCommand) { player, _ in player.nextChapter() }
+        register(center.changePlaybackPositionCommand) { player, event in
+            guard let event = event as? MPChangePlaybackPositionCommandEvent,
+                  event.positionTime.isFinite, event.positionTime >= 0,
+                  event.positionTime < Double(Int64.max) / 1000 else { return }
+            player.seek(to: Int64(event.positionTime * 1000))
+        }
+        center.skipForwardCommand.isEnabled = false
+        center.skipBackwardCommand.isEnabled = false
         updateNowPlaying()
-
-        let cmdCenter = MPRemoteCommandCenter.shared()
-        cmdCenter.playCommand.isEnabled = true
-        cmdCenter.pauseCommand.isEnabled = true
-        cmdCenter.togglePlayPauseCommand.isEnabled = true
-        cmdCenter.togglePlayPauseCommand.addTarget { [weak self] _ in
-            guard let self, !self.currentChapters.isEmpty else {
-                return .noActionableNowPlayingItem
-            }
-            self.togglePlayPause()
-            return .success
-        }
-        cmdCenter.playCommand.addTarget { [weak self] _ in
-            self?.play(); return .success
-        }
-        cmdCenter.pauseCommand.addTarget { [weak self] _ in
-            self?.pause(); return .success
-        }
-        // 锁屏/耳机/车机 3 键显式启用：上一章 / 播放暂停 / 下一章。
-        // v2.5.9：移除 15 秒跳转按钮；系统进度条拖动（changePlaybackPosition）保留。
-        cmdCenter.previousTrackCommand.isEnabled = true
-        cmdCenter.nextTrackCommand.isEnabled = true
-        cmdCenter.nextTrackCommand.addTarget { [weak self] _ in
-            self?.nextChapter(); return .success
-        }
-        cmdCenter.previousTrackCommand.addTarget { [weak self] _ in
-            self?.previousChapter(); return .success
-        }
-        cmdCenter.changePlaybackPositionCommand.addTarget { [weak self] event in
-            if let ev = event as? MPChangePlaybackPositionCommandEvent {
-                self?.seek(to: Int64(ev.positionTime * 1000))
-            }
-            return .success
-        }
-        // v2.5.9：15 秒跳转按钮不再暴露在锁屏/车机，App 内按钮不受影响。
-        cmdCenter.skipForwardCommand.isEnabled = false
-        cmdCenter.skipBackwardCommand.isEnabled = false
     }
 
     private func addPeriodicTimeObserver() {
@@ -1286,9 +1309,41 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
             DispatchQueue.main.async { [weak self] in self?.refreshSystemNowPlaying() }
             return
         }
-        if isPlaying { setupAudioSession() }
+        if remoteTargets.isEmpty { setupNowPlaying() }
+        if player.currentItem != nil { setupAudioSession() }
         refreshNowPlayingArtwork()
         updateNowPlaying()
+        writeNowPlayingDiagnostics()
+    }
+
+    /// Local evidence for distinguishing app registration from a container's
+    /// system-media ownership. Reading this back cannot prove lock-screen ownership.
+    private func writeNowPlayingDiagnostics() {
+        let session = AVAudioSession.sharedInstance()
+        let center = MPNowPlayingInfoCenter.default()
+        let info = center.nowPlayingInfo ?? [:]
+        let report: [String: Any] = [
+            "date": ISO8601DateFormatter().string(from: Date()),
+            "bundleIdentifier": Bundle.main.bundleIdentifier ?? "",
+            "processName": ProcessInfo.processInfo.processName,
+            "audioCategory": session.category.rawValue,
+            "routeSharingPolicy": session.routeSharingPolicy.rawValue,
+            "activationError": audioSessionError ?? "",
+            "hasPlayerItem": player.currentItem != nil,
+            "requestedPlaying": isPlaying,
+            "actualRate": player.rate,
+            "timeControlStatus": player.timeControlStatus.rawValue,
+            "playbackState": center.playbackState.rawValue,
+            "registeredRemoteCommands": remoteTargets.count,
+            "hasTitle": info[MPMediaItemPropertyTitle] != nil,
+            "hasBook": info[MPMediaItemPropertyAlbumTitle] != nil,
+            "hasArtwork": info[MPMediaItemPropertyArtwork] != nil,
+            "mediaType": info[MPNowPlayingInfoPropertyMediaType] ?? -1
+        ]
+        guard let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first,
+              let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+        else { return }
+        try? data.write(to: folder.appendingPathComponent("NowPlayingDiagnostics.json"), options: .atomic)
     }
 
     private func updateNowPlaying() {
@@ -1580,21 +1635,8 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
                     currentKey: transcriptKey)
             }
         }
-        // 自动下载后续章（设置默认关）：真播放装载时排队其后 N 章，
-        // 静默装载/镜像重建不触发；已下载/排队中由下载队列自身去重跳过。
-        if autoPlay, !silentWrite, !keepMirrorChain,
-           AutoDownloadSettings.isEnabled, let album = currentAlbum {
-            let items = AutoDownloadSettings.queueItems(
-                chapters: currentChapters, currentIndex: currentChapterIdx,
-                count: AutoDownloadSettings.count)
-            if !items.isEmpty {
-                // 只入队不立即下载：在线章期间下载闸门关闭，队列暂停；
-                // 本地章/暂停/播完开闸后才真正下载，不与在线流并发。
-                Task { @MainActor in
-                    ChapterDownloadManager.shared.enqueueBatch(album: album, chapters: items)
-                }
-            }
-        }
+        // fix5: removed the legacy N-chapter auto-download feature.
+        // Only the transcript coordinator may request the current/next chapter.
 
         // build 36 返修（r4 · CI 失败 1+3 进程击杀收口）：nil repository（单测/预览配置，
         // 生产经 AppContainer 恒注入非 nil）下不再构造 AVAsset/AVPlayerItem/
@@ -1870,6 +1912,7 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         // 使镜像重建的「实时位置」只可能是本章位置。进度条也从落点起显示。
         currentPositionMs = startMs
         if autoPlay {
+            setupAudioSession()
             isPlaying = true
             // build 27：isPlaying 先置位，applyRate 内 guard 通过（条目尚在加载时
             // 由 statusObserver readyToPlay 再重放一次，双保险）
@@ -3330,75 +3373,17 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         resolveLock.unlock()
     }
 
-    /// 启动追更只预取可用的免费章节，不影响播放状态。
-    func cacheUpdate(_ album: Album, chapter: Chapter) async {
-        // 在线播放期间不做追更整章下载，避免与当前流并发。
-        guard !playbackRequested || currentChapterIsLocalFile else { return }
-        let key = PlayUri.build(src: album.source, albumId: album.albumId, chapterIdx: chapter.index)
-        guard ChapterAudioCache.shared.cachedFileURL(forKey: key) == nil,
-              let repository = playbackRepository,
-              let candidates = try? await repository.getPlayUrlCandidates(src: album.source, albumId: album.albumId, chapterIdx: chapter.index, detailPath: album.detailPath, markPaid: false, chapterId: chapter.chapterId),
-              let first = candidates.first, let url = URL(string: first) else { return }
-        var request = URLRequest(url: url)
-        request.allowsCellularAccess = true
-        Self.applyBiliCdnHeaders(to: &request, url: url)
-        _ = await ChapterAudioCache.shared.prefetch(key: key, request: request, session: proxySession)
-    }
+    /// fix5: shelf metadata still refreshes, but no audio auto-download is started.
+    /// Only ChapterTranscriptManager may request its scoped current/next audio.
+    func cacheUpdate(_ album: Album, chapter: Chapter) async {}
 
     private func scheduleNextChapterPrefetch(delaySeconds: Double = 0) {
-        // 在线章播放全程禁止整章预取；只有本地章、暂停或播完后才允许。
-        guard !playbackRequested || currentChapterIsLocalFile else {
-            cancelBackgroundChapterDownloads()
-            return
-        }
         prefetchTask?.cancel()
-        // v2.4.2：弱网自适应——按当前镜像重试次数收缩预取窗口。
-        let ahead = Self.prefetchAheadCount(
-            consecutiveFailures: currentMirrorAttempts())
-        guard let album = currentAlbum,
-              let repository = playbackRepository,
-              let range = Self.prefetchRange(currentIndex: currentChapterIdx,
-                                             totalCount: currentChapters.count,
-                                             aheadCount: ahead) else { return }
-        let snapshot = currentChapters
-        prefetchTask = Task { [weak self] in
-            if delaySeconds > 0 {
-                try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
-            }
-            guard let self, !Task.isCancelled else { return }
-            for idx in range {
-                guard !Task.isCancelled,
-                      !self.playbackRequested || self.currentChapterIsLocalFile else { return }
-                let next = snapshot[idx]
-                let key = PlayUri.build(src: album.source, albumId: album.albumId,
-                                        chapterIdx: next.index)
-                if ChapterAudioCache.shared.cachedFileURL(forKey: key) != nil { continue }
-
-                // 直链口径与播放主路径一致：detailPath 必传，候选镜像随条目入缓存。
-                let resolved: String
-                if let cached = self.resolvedPlayUrl(forKey: key) {
-                    resolved = cached
-                } else {
-                    guard let candidates = try? await repository.getPlayUrlCandidates(
-                        src: album.source, albumId: album.albumId, chapterIdx: next.index,
-                        detailPath: album.detailPath, markPaid: false, chapterId: next.chapterId),
-                        let first = candidates.first, !first.isEmpty else { continue }
-                    self.storeResolved(key: key, url: first,
-                                       mirrors: Array(candidates.dropFirst()))
-                    resolved = first
-                }
-                guard !Task.isCancelled,
-                      !self.playbackRequested || self.currentChapterIsLocalFile,
-                      let remote = URL(string: resolved) else { return }
-                var request = URLRequest(url: remote)
-                Self.applyBiliCdnHeaders(to: &request, url: remote)
-                _ = await ChapterAudioCache.shared.prefetch(
-                    key: key, request: request, session: self.proxySession)
-            }
-        }
+        prefetchTask = nil
     }
 
     deinit {
+        for (command, token) in remoteTargets { command.removeTarget(token) }
         playbackWatchdog?.cancel()
         analysis?.cancel()
         if let obs = timeObserver { player.removeTimeObserver(obs) }
