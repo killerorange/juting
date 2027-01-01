@@ -129,7 +129,7 @@ private struct ShelfLibraryContent: View {
                 if let container { container.shelfUpdates.refreshIfStale(container: container) }
             }
             .onDisappear { playRequest = UUID() }
-            .animation(.easeInOut(duration: 0.25), value: removed.count)
+            .animation(CodaPageMotion.standard, value: removed.count)
     }
 
     @ViewBuilder
@@ -237,7 +237,7 @@ private struct ShelfLibraryContent: View {
                 try? await Task.sleep(for: .milliseconds(500))
             }
             guard !Task.isCancelled, generation == removalGeneration else { return }
-            withAnimation { removed = [] }
+            withAnimation(CodaPageMotion.standard) { removed = [] }
         }
     }
 
