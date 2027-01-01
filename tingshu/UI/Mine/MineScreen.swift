@@ -366,11 +366,11 @@ private struct DataCardContent: View {
         HStack(spacing: 0) {
             cell(durationValue, unit: durationUnit, label: "收听时长")
             divider
-            cell("\(shelfCount)", unit: "本", label: "书架书籍")
+            cell(compactNumber(Double(shelfCount)), unit: "本", label: "书架书籍")
             divider
-            cell("\(store?.listeningDays ?? 0)", unit: "天", label: "收听天数")
+            cell(compactNumber(Double(store?.listeningDays ?? 0)), unit: "天", label: "收听天数")
             divider
-            cell("\(ListeningLibrary.shared.totalFinishedCount)", unit: "集", label: "已听集数")
+            cell(compactNumber(Double(ListeningLibrary.shared.totalFinishedCount)), unit: "集", label: "已听集数")
         }
         .padding(.vertical, 18)
         .padding(.horizontal, 8)
@@ -389,19 +389,28 @@ private struct DataCardContent: View {
         VStack(spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(value)
-                    .font(.system(size: 30, weight: .bold))
+                    .font(.system(size: 34, weight: .bold))
                     .monospacedDigit()
                     .lineLimit(1)
-                    .minimumScaleFactor(0.6)
+                    .minimumScaleFactor(0.5)
                 Text(unit)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
             }
+            .frame(height: 40, alignment: .bottom)
             Text(label)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
         }
-        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 4)
+        .frame(minWidth: 0, maxWidth: .infinity)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(label)，\(fullValue(for: label))\(unit)")
     }
 
     /// 收听时长自适应：不足 1 小时显示分钟，满 1 小时显示小时（一位小数）。
@@ -411,9 +420,31 @@ private struct DataCardContent: View {
     }
     private var durationValue: String {
         let m = durationMinutes
-        if m < 60 { return "\(m)" }
-        let h = Double(m) / 60
-        return h == h.rounded() ? String(Int(h)) : String(format: "%.1f", h)
+        return compactNumber(m < 60 ? Double(m) : Double(m) / 60)
     }
     private var durationUnit: String { durationMinutes < 60 ? "分钟" : "小时" }
+
+    /// Compact only the number; the unit keeps its own uncompressed width.
+    private func compactNumber(_ value: Double) -> String {
+        let suffixes = ["", "k", "m", "b", "t", "q", "Q"]
+        var scaled = max(0, value)
+        var index = 0
+        while scaled >= 999.95, index < suffixes.count - 1 {
+            scaled /= 1_000
+            index += 1
+        }
+        return scaled.formatted(.number.locale(Locale(identifier: "en_US_POSIX"))
+            .grouping(.never).precision(.fractionLength(0...1))) + suffixes[index]
+    }
+
+    private func fullValue(for label: String) -> String {
+        switch label {
+        case "书架书籍": return String(shelfCount)
+        case "收听天数": return String(store?.listeningDays ?? 0)
+        case "已听集数": return String(ListeningLibrary.shared.totalFinishedCount)
+        default:
+            let minutes = durationMinutes
+            return minutes < 60 ? String(minutes) : String(format: "%.1f", Double(minutes) / 60)
+        }
+    }
 }
