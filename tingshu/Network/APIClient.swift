@@ -1,5 +1,29 @@
 import Foundation
 
+/// Shared presentation only: retry/security decisions stay in the existing transport.
+enum UserFacingNetworkError {
+    static func message(for error: Error) -> String {
+        if error is CancellationError { return "加载已取消，可以重试" }
+        if let exhausted = error as? ConnectionRetryExhaustedError {
+            return exhausted.localizedDescription
+        }
+        guard let error = error as? URLError else {
+            return (error as? LocalizedError)?.errorDescription ?? "暂时无法加载，请稍后重试"
+        }
+        switch error.code {
+        case .notConnectedToInternet: return "当前没有网络，已下载的章节仍可在「下载」中收听"
+        case .timedOut: return "连接超时，请稍后重试或切换网络"
+        case .networkConnectionLost, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+            return "网络连接不稳定，请检查网络后重试"
+        case .cancelled: return "加载已中断，可以重试"
+        case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate:
+            return "暂时无法安全连接到音源服务器，请稍后重试"
+        case .fileDoesNotExist: return "本地音频文件已被移动或删除，请重新下载"
+        default: return "音源暂时不可用，请稍后重试或尝试其他音源"
+        }
+    }
+}
+
 /// 重试策略（P0-5）：502/503/504 瞬时故障退避重试，语义与安卓 MsrcHttp 对齐。
 enum HttpRetryPolicy {
     static let retryableStatuses: Set<Int> = [502, 503, 504]
