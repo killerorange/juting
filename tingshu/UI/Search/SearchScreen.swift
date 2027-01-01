@@ -11,6 +11,8 @@ import SwiftUI
 struct SearchScreen: View {
     @Environment(\.appContainer) private var appContainer
     @State private var keyword = ""
+    @State private var searchRevision = UUID()
+    @State private var lastSubmitted = ""
     @State private var results: [Album] = []
     @State private var isSearching = false
     @State private var errorMessage: String?
@@ -48,6 +50,10 @@ struct SearchScreen: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            if !lastSubmitted.isEmpty && !isSearching && results.isEmpty && errorMessage == nil {
+                ContentUnavailableView("没有找到相关书籍", systemImage: "magnifyingglass",
+                    description: Text("试试书名、作者或更短的关键词"))
+            }
             ForEach(results) { album in
                 NavigationLink {
                     AlbumScreen(album: album)
@@ -72,6 +78,24 @@ struct SearchScreen: View {
             Task { await search() }
         }
         .onAppear { history = historyStore.all }
+        .onChange(of: keyword) { _, value in
+            let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text != lastSubmitted { searchRevision = UUID(); isSearching = false }
+            if text.isEmpty {
+                results = []; failedSources = []; errorMessage = nil
+                lastSubmitted = ""; isSearching = false
+            }
+        }
+        .task(id: keyword) {
+            do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+            let query = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !query.isEmpty, query != lastSubmitted else { return }
+            await search()
+            if Task.isCancelled, isSearching, query == lastSubmitted {
+                isSearching = false
+                lastSubmitted = ""
+            }
+        }
         .navigationTitle("搜索")
     }
 
@@ -187,6 +211,9 @@ struct SearchScreen: View {
         guard !kw.isEmpty else { return }
         guard let container = appContainer else { return }
 
+        let revision = UUID()
+        searchRevision = revision
+        lastSubmitted = kw
         isSearching = true
         errorMessage = nil
         failedSources = []
@@ -208,9 +235,11 @@ struct SearchScreen: View {
         // build 51 · P1-1（质检必修）：增量回填——每返回一个源就先上屏，
         // 不再等全部源收齐（单源最坏 46.5s 的等待被 3s 护栏 + 逐源回填消除）
         let outcome = await searcher.search(keyword: kw) { partial in
+            guard !Task.isCancelled, revision == searchRevision else { return }
             results = partial.albums
             failedSources = partial.failedSourceNames
         }
+        guard !Task.isCancelled, revision == searchRevision else { return }
         results = outcome.albums
         failedSources = outcome.failedSourceNames
         isSearching = false
