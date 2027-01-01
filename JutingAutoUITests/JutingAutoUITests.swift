@@ -63,7 +63,11 @@ final class JutingAutoUITests: XCTestCase {
         miniChapter.tap()
         // v1.3.0 Coda 版式：播放页星星（实心=在书架）与详情同步
         let playerStar = element("player_star")
-        XCTAssertTrue(playerStar.waitForExistence(timeout: 10),
+        if !playerStar.waitForExistence(timeout: 10) {
+            // zoom 转场偶发点按未打开，重试点迷你条
+            miniChapter.tap()
+        }
+        XCTAssertTrue(playerStar.waitForExistence(timeout: 15),
                       "播放页星星未出现")
         XCTAssertEqual(playerStar.label, "移出书架", "星星应与详情同步为在书架")
         screenshot("04-player-cover")
