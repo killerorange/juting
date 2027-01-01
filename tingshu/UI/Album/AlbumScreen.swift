@@ -340,7 +340,7 @@ struct AlbumScreen: View {
                 // 只放图标，单层玻璃圆钮由系统工具栏提供，与左上返回钮
                 // 同尺寸同材质；自加 glassSurface 会叠成双层圆圈灰底。
                 Button { toggleFavorite() } label: {
-                    Image(systemName: isFavorite ? "heart.fill" : "heart")
+                    Image(systemName: isFavorite ? "star.fill" : "star")
                         .foregroundStyle(isFavorite ? Color.accentColor : Color.secondary)
                 }
                 .accessibilityLabel(isFavorite ? "移出书架" : "加入书架")
