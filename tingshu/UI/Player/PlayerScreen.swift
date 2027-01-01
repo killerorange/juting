@@ -51,46 +51,51 @@ struct PlayerScreen: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
-            ZStack {
+        // 全屏布局（GPT 审查 P0）：根部不再用安全区内的 GeometryReader
+        // 定尺寸+clipped——那会把背景的 ignoresSafeArea 扩展裁回安全区，
+        // 造成上下白边、底行被切。改为背景层单独 ignoresSafeArea 铺满
+        // 状态栏到 home indicator，前景 VStack 留在安全区内自然布局，
+        // 底行完整可见。忽略安全区后 geo.safeAreaInsets 归零（Gemini
+        // 员工确认），故前景不读 insets、靠系统安全区定位。
+        ZStack {
+            GeometryReader { geo in
                 blurredBackground(size: geo.size)
-                VStack(spacing: 0) {
-                    dragHandle
-                    if showTranscriptPage {
-                        transcriptHeader
-                        transcriptBody
-                            .frame(maxHeight: .infinity)
-                            .transition(.opacity)
-                    } else {
-                        coverPage(availableSize: geo.size)
-                            .frame(maxHeight: .infinity)
-                            .transition(.opacity)
-                    }
-                    if let playbackError = pm?.playbackError {
-                        errorBanner(playbackError)
-                    } else if pm?.isChapterLoading == true {
-                        Text("加载中…")
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.75))
-                            .padding(.bottom, 4)
-                    }
-                    if let pm {
-                        PlayerProgressSection(pm: pm, speedMenu: speedCapsule)
-                    }
-                    controlRow
-                    volumeRow
-                    bottomRow
-                }
-                .padding(.horizontal, 24)
-                .padding(.top, 2)
-                .padding(.bottom, 10)
-                .offset(y: dragOffset)
-                .frame(width: geo.size.width, height: geo.size.height)
             }
-            .frame(width: geo.size.width, height: geo.size.height)
-            .clipped()
+            .ignoresSafeArea()
+            VStack(spacing: 0) {
+                dragHandle
+                if showTranscriptPage {
+                    transcriptHeader
+                    transcriptBody
+                        .frame(maxHeight: .infinity)
+                        .transition(.opacity)
+                } else {
+                    coverPage(availableSize: UIScreen.main.bounds.size)
+                        .frame(maxHeight: .infinity)
+                        .transition(.opacity)
+                }
+                if let playbackError = pm?.playbackError {
+                    errorBanner(playbackError)
+                } else if pm?.isChapterLoading == true {
+                    Text("加载中…")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.75))
+                        .padding(.bottom, 4)
+                }
+                if let pm {
+                    PlayerProgressSection(pm: pm, speedMenu: speedCapsule)
+                }
+                controlRow
+                volumeRow
+                bottomRow
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 2)
+            .padding(.bottom, 6)
+            .offset(y: dragOffset)
         }
         .foregroundStyle(.white)
+        .preferredColorScheme(.dark)
         .animation(.smooth(duration: 0.38), value: showTranscriptPage) // Coda PortraitPageMotion: artwork .30 / header .40
         .animation(.easeInOut(duration: 0.3), value: pm?.isPlaying ?? false) // Coda NowPlayingPortraitArtwork
         .onChange(of: pm?.playbackError) { _, err in
@@ -226,7 +231,6 @@ struct PlayerScreen: View {
         }
         .frame(width: size.width, height: size.height)
         .clipped()
-        .ignoresSafeArea()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
@@ -236,7 +240,7 @@ struct PlayerScreen: View {
     private func coverPage(availableSize: CGSize) -> some View {
         // 封面尺寸按屏宽封顶：水平边距 24×2 内不溢出。
         let coverSize = min(320, availableSize.width - 48,
-                            max(180, availableSize.height * 0.36))
+                            max(180, availableSize.height * 0.33))
         return VStack(spacing: 0) {
             Spacer(minLength: 8)
             CoverImage(url: pm?.coverUrl, size: coverSize,
@@ -456,8 +460,19 @@ struct PlayerScreen: View {
 
     /// 长句按标点细切分显示：每片不超过约 18 字，时间按字数在原句
     /// 时间窗内单调分配（只影响显示高亮，点句跳片首）。
+    /// displayLines 每秒随进度重算整章切分浪费，单条缓存按
+    /// 句数+首尾时间+总字数命中（文稿不变则不重切）。
+    private static var displayLinesCache:
+        (key: String, lines: [TranscriptSentence])?
+
     static func displayLines(_ sentences: [TranscriptSentence])
         -> [TranscriptSentence] {
+        let cacheKey = "\(sentences.count)|\(sentences.first?.startMs ?? 0)|"
+            + "\(sentences.last?.endMs ?? 0)|"
+            + "\(sentences.reduce(0) { $0 + $1.text.count })"
+        if let cached = displayLinesCache, cached.key == cacheKey {
+            return cached.lines
+        }
         var result: [TranscriptSentence] = []
         var nextId = 0
         for sentence in sentences {
@@ -483,27 +498,34 @@ struct PlayerScreen: View {
                 nextId += 1
             }
         }
+        displayLinesCache = (cacheKey, result)
         return result
     }
 
+    /// 分段优先标点（GPT 审查 P2）：软阈值 12 字后遇标点才断，
+    /// 强标点（。！？；）8 字即可断；无标点长串 26 字兜底硬切，
+    /// 避免旧版 20 字硬切落在语义中间、切分过密连续滚动。
     private static func splitPieces(_ text: String) -> [String] {
-        let breaks: Set<Character> = ["，", ",", "、", "；", ";", "：", ":",
-                                      "。", "！", "？", "…"]
+        let strong: Set<Character> = ["。", "！", "？", "；", ";", "…"]
+        let soft: Set<Character> = ["，", ",", "、", "：", ":"]
         var pieces: [String] = []
         var current = ""
         for ch in text {
             current.append(ch)
-            if breaks.contains(ch), current.count >= 8 {
+            if strong.contains(ch), current.count >= 8 {
                 pieces.append(current)
                 current = ""
-            } else if current.count >= 20 {
+            } else if soft.contains(ch), current.count >= 12 {
+                pieces.append(current)
+                current = ""
+            } else if current.count >= 26 {
                 pieces.append(current)
                 current = ""
             }
         }
         if !current.isEmpty { pieces.append(current) }
         // 尾片太短并入前片，避免一行两三个字。
-        if pieces.count > 1, let last = pieces.last, last.count < 5 {
+        if pieces.count > 1, let last = pieces.last, last.count < 6 {
             pieces[pieces.count - 2] += last
             pieces.removeLast()
         }
