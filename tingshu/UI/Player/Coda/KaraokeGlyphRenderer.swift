@@ -249,7 +249,10 @@ struct KaraokeGlyphRenderer {
                 let right = min(CGFloat(image.width), ceil(max(first, last) * scale))
                 let crop = CGRect(x: left, y: floor((height - top) * scale),
                                   width: right - left, height: ceil((top - bottom) * scale))
-                guard crop.width > 0, crop.height > 0, let piece = image.cropping(to: crop) else { continue }
+                // Never show a partially successful tile cache: skipping a
+                // non-whitespace glyph makes correct transcript text vanish.
+                // Return no tiles so draw() uses the complete Core Text row.
+                guard crop.width > 0, crop.height > 0, let piece = image.cropping(to: crop) else { return [] }
                 let indices = characterRanges.indices.filter {
                     NSIntersectionRange(characterRanges[$0], intersection).length > 0
                 }
