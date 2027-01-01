@@ -9,8 +9,16 @@ import SwiftUI
 /// 外边距 12（FloatingChrome.horizontalMargin）。数据绑定换橘听，
 /// 长按菜单为橘听保留功能。搜索页/选择模式隐藏规则在 ContentView。
 struct MiniPlayerBar: View {
+    /// 照 Coda IOSMiniPlayerBar.Presentation：iOS 26 系统 bottom accessory
+    /// 展开态 bottomAccessory / 内嵌态 inlineAccessory，旧系统 legacyOverlay
+    /// 自绘玻璃胶囊。尺寸数值三态与 Coda 原值一致。
+    enum Presentation { case bottomAccessory, inlineAccessory, legacyOverlay
+        var isInline: Bool { self == .inlineAccessory }
+        var drawsBackground: Bool { self == .legacyOverlay }
+    }
     @Environment(\.appContainer) private var container
     let onTap: () -> Void
+    var presentation: Presentation = .legacyOverlay
 
     private var pm: PlaybackManager? { container?.playbackManager }
     private var hasMedia: Bool {
@@ -32,10 +40,10 @@ struct MiniPlayerBar: View {
         Group {
             if hasMedia {
                 ZStack(alignment: .bottom) {
-                    HStack(spacing: 10) {
+                    HStack(spacing: presentation.isInline ? 8 : 10) {
                         Button(action: onTap) {
-                            HStack(spacing: 10) {
-                                CoverImage(url: pm?.coverUrl, size: 40,
+                            HStack(spacing: presentation.isInline ? 8 : 10) {
+                                CoverImage(url: pm?.coverUrl, size: presentation.isInline ? 30 : 40,
                                            source: pm?.currentAlbum?.source)
                                     .clipShape(RoundedRectangle(
                                         cornerRadius: 6, style: .continuous))
@@ -47,10 +55,12 @@ struct MiniPlayerBar: View {
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.primary)
                                         .lineLimit(1)
+                                    if !presentation.isInline {
                                     Text(chapterLine)
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
+                                    }
                                 }
                                 .frame(maxWidth: .infinity,
                                        alignment: .leading)
@@ -62,9 +72,11 @@ struct MiniPlayerBar: View {
                         .accessibilityLabel("打开播放页")
                         .accessibilityHint("打开正在播放")
 
+                        if !presentation.isInline {
                         transportButton("backward.fill", label: "上一章",
                                         identifier: "mini_previous_chapter") {
                             pm?.previousChapter()
+                        }
                         }
                         Button {
                             if pm?.playbackError != nil {
@@ -84,14 +96,16 @@ struct MiniPlayerBar: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel((pm?.isPlaying ?? false) ? "暂停" : "播放")
                         .accessibilityIdentifier("mini_play_pause")
+                        if !presentation.isInline {
                         transportButton("forward.fill", label: "下一章",
                                         identifier: "mini_next_chapter") {
                             pm?.nextChapter()
                         }
+                        }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .frame(height: 52)
+                    .padding(.horizontal, presentation.isInline ? 8 : 12)
+                    .padding(.vertical, presentation.isInline ? 3 : 6)
+                    .frame(height: presentation.drawsBackground ? 52 : nil)
 
                 }
                 .simultaneousGesture(
@@ -125,8 +139,7 @@ struct MiniPlayerBar: View {
                         Button(ListeningLibrary.rate(s)) { pm?.speed = s }
                     }
                 }
-                .glassCapsule(interactive: true)
-                .padding(.horizontal, 12) // Coda FloatingChrome.horizontalMargin
+                .modifier(MiniBarBackground(draws: presentation.drawsBackground))
             }
         }
     }
@@ -143,5 +156,19 @@ struct MiniPlayerBar: View {
         .buttonStyle(.plain)
         .accessibilityLabel(label)
         .accessibilityIdentifier(identifier)
+    }
+}
+
+
+/// legacyOverlay 自绘玻璃胶囊 + 外边距 12（Coda FloatingChrome.horizontalMargin）；
+/// 系统 accessory 态容器与边距由系统给，不再自绘（与 Coda 一致）。
+private struct MiniBarBackground: ViewModifier {
+    let draws: Bool
+    func body(content: Content) -> some View {
+        if draws {
+            content.glassCapsule(interactive: true).padding(.horizontal, 12)
+        } else {
+            content
+        }
     }
 }
