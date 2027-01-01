@@ -252,6 +252,8 @@ final class ChapterTranscriptManager {
         let chapter: Chapter
         let position: Int
         var userInitiated: Bool
+        var allowsDownload = false
+        var retryCount = 0
         var key: String {
             ChapterDownloadManager.key(src: album.source, albumId: album.albumId,
                                        chapterIdx: chapter.index)
@@ -259,6 +261,10 @@ final class ChapterTranscriptManager {
     }
 
     private let store: TranscriptStore
+    typealias Transcriber = (URL, @escaping TranscriptEngine.Progress) async throws -> TranscriptEngine.Result
+    private let transcriber: Transcriber
+    private let audioFile: @MainActor (Album, Chapter) -> URL?
+    private let authorization: ((Bool) async throws -> Void)?
     private(set) var phases: [String: Phase] = [:]
     /// 边生成边显示：已识别句子（整章完成前先给播放页渲染）。
     private(set) var partialSentences: [String: [TranscriptSentence]] = [:]
@@ -273,6 +279,8 @@ final class ChapterTranscriptManager {
     private var nextPlaybackJob: Job?
     private var nextRequestedKey: String?
     private var permissionTask: Task<Void, Never>?
+    @ObservationIgnored private var retryTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var exhaustedRetryKeys: Set<String> = []
 
     /// Opening the transcript is the user action. Coda loads lyrics from its
     /// track lifecycle; this app must obtain speech permission and source audio.
@@ -315,8 +323,18 @@ final class ChapterTranscriptManager {
                 userInitiated: false, allowsDownload: true)
     }
 
-    init(store: TranscriptStore = .shared) {
+    init(store: TranscriptStore = .shared,
+         transcriber: @escaping Transcriber = { file, progress in
+             try await TranscriptEngine.transcribe(fileURL: file, progress: progress)
+         },
+         audioFile: @escaping @MainActor (Album, Chapter) -> URL? = { album, chapter in
+             ChapterDownloadManager.localFileURL(src: album.source, albumId: album.albumId, chapterIdx: chapter.index)
+         },
+         authorization: ((Bool) async throws -> Void)? = nil) {
         self.store = store
+        self.transcriber = transcriber
+        self.audioFile = audioFile
+        self.authorization = authorization
     }
 
     static func key(album: Album, chapter: Chapter) -> String {
@@ -364,6 +382,8 @@ final class ChapterTranscriptManager {
             phases[key] = .ready
             return
         }
+        // View reappearance/foreground callbacks are not new retry budgets.
+        guard !exhaustedRetryKeys.contains(key), retryTasks[key] == nil else { return }
         if case .generating = phases[key] ?? .idle {
             // 手动点已在自动生成的章：提升为手动优先（转写队列插队最前；
             // 还在等下载的同步给下载队列插队+低优先级并发例外）。
@@ -382,12 +402,16 @@ final class ChapterTranscriptManager {
             return
         }
         let job = Job(album: album, chapter: chapter, position: position,
-                      userInitiated: userInitiated)
-        if ChapterDownloadManager.localFileURL(
-            src: album.source, albumId: album.albumId,
-            chapterIdx: chapter.index) != nil {
+                      userInitiated: userInitiated, allowsDownload: allowsDownload)
+        start(job)
+    }
+
+    private func start(_ job: Job) {
+        let album = job.album, chapter = job.chapter, position = job.position
+        let key = job.key, userInitiated = job.userInitiated
+        if audioFile(album, chapter) != nil {
             enqueue(job)
-        } else if userInitiated || allowsDownload {
+        } else if userInitiated || job.allowsDownload {
             // 在线章：先下载本章。手动文稿下载插队最前 + 低优先级并发
             // 例外（预缓存/自动下载仍受闸门约束），播放流优先占带宽。
             ChapterDownloadManager.shared.enqueue(
@@ -400,6 +424,8 @@ final class ChapterTranscriptManager {
             waitingTasks[key] = Task { [weak self] in
                 await self?.waitForDownload(job)
             }
+        } else if job.retryCount > 0 {
+            handleFailure(job, message: "本章音频文件不存在，请重新下载")
         } else {
             phases[key] = .idle
         }
@@ -433,6 +459,11 @@ final class ChapterTranscriptManager {
                 phases[key] = .idle
             }
         }
+        for (key, task) in retryTasks where !allowed.contains(key) {
+            task.cancel()
+            retryTasks[key] = nil
+            if case .generating = phases[key] ?? .idle { phases[key] = .idle }
+        }
     }
 
     func cancel(album: Album, chapter: Chapter) {
@@ -440,6 +471,8 @@ final class ChapterTranscriptManager {
     }
 
     func cancel(key: String) {
+        retryTasks[key]?.cancel()
+        retryTasks[key] = nil
         ChapterDownloadManager.shared.revokeTranscriptBypass(key: key)
         if playbackKey == key {
             permissionTask?.cancel()
@@ -462,6 +495,7 @@ final class ChapterTranscriptManager {
     /// 删下载连带：取消生成并删文稿缓存。
     func deleteTranscript(key: String) {
         cancel(key: key)
+        exhaustedRetryKeys.remove(key)
         documents[key] = nil
         partialSentences[key] = nil
         phases[key] = nil
@@ -513,9 +547,7 @@ final class ChapterTranscriptManager {
         // 轮询下载记录：完成→入转写队列；失败→报失败可重试；
         // 记录被删→取消等待。1 秒一查，开销可忽略。
         while !Task.isCancelled {
-            if ChapterDownloadManager.localFileURL(
-                src: job.album.source, albumId: job.album.albumId,
-                chapterIdx: job.chapter.index) != nil {
+            if audioFile(job.album, job.chapter) != nil {
                 waitingTasks[job.key] = nil
                 enqueue(job)
                 return
@@ -531,8 +563,7 @@ final class ChapterTranscriptManager {
             switch record.state {
             case .failed:
                 waitingTasks[job.key] = nil
-                phases[job.key] = .failed(
-                    record.errorMessage ?? "本章下载失败，文稿生成已停，可重试")
+                handleFailure(job, message: record.errorMessage ?? "本章下载失败，文稿生成已停")
                 return
             case .downloading:
                 phases[job.key] = .generating(
@@ -561,15 +592,11 @@ final class ChapterTranscriptManager {
         }
         do {
             try await ensureAuthorized(userInitiated: job.userInitiated)
-            guard let fileURL = ChapterDownloadManager.localFileURL(
-                src: job.album.source, albumId: job.album.albumId,
-                chapterIdx: job.chapter.index) else {
+            guard let fileURL = audioFile(job.album, job.chapter) else {
                 throw TranscriptError.message("本章音频文件不存在，请重新下载后再生成文稿")
             }
             phases[key] = .generating(progress: 0, message: "正在生成文稿…")
-            let result = try await TranscriptEngine.transcribe(
-                fileURL: fileURL
-            ) { [weak self] progress, message, partialPieces in
+            let result = try await transcriber(fileURL) { [weak self] progress, message, partialPieces in
                 Task { @MainActor [weak self] in
                     guard let self, self.activeJob?.id == job.id else { return }
                     self.phases[key] = .generating(
@@ -594,6 +621,7 @@ final class ChapterTranscriptManager {
                 createdAt: Int64(Date().timeIntervalSince1970 * 1000),
                 durationMs: result.durationMs, sentences: result.sentences)
             try store.save(document)
+            exhaustedRetryKeys.remove(key)
             documents[key] = document
             partialSentences[key] = nil
             if !queue.contains(where: { $0.key == key }) {
@@ -611,16 +639,46 @@ final class ChapterTranscriptManager {
                 phases[key] = .needsPermission
             }
         } catch {
-            partialSentences[key] = nil
+            // Some recognizers surface cancellation as NSError. Never retry it.
+            guard !Task.isCancelled else {
+                if !queue.contains(where: { $0.key == key }) { phases[key] = .idle }
+                return
+            }
             if !queue.contains(where: { $0.key == key }) {
-                phases[key] = .failed(
-                    (error as? TranscriptError)?.userMessage
-                        ?? "文稿生成失败，播放不受影响，可重试")
+                handleFailure(job, message: (error as? TranscriptError)?.userMessage
+                    ?? "文稿生成失败，播放不受影响")
             }
         }
     }
 
+    /// Coda's request ownership/cancellation model, adapted to speech jobs.
+    /// One budget spans both downloading and recognition; no recursive retry.
+    private func handleFailure(_ job: Job, message: String) {
+        guard !Task.isCancelled else { return }
+        let key = job.key
+        guard job.retryCount == 0 else {
+            exhaustedRetryKeys.insert(key)
+            partialSentences[key] = nil
+            phases[key] = .failed(message + "（已自动重试一次）")
+            return
+        }
+        let retry = Job(album: job.album, chapter: job.chapter, position: job.position,
+            userInitiated: job.userInitiated, allowsDownload: job.allowsDownload, retryCount: 1)
+        phases[key] = .generating(progress: nil, message: "文稿生成失败，正在自动重试一次…")
+        retryTasks[key] = Task { [weak self] in
+            // Let run's defer release the serial recognizer before handoff.
+            await Task.yield()
+            guard !Task.isCancelled, let self else { return }
+            self.retryTasks[key] = nil
+            self.start(retry)
+        }
+    }
+
     private func ensureAuthorized(userInitiated: Bool) async throws {
+        if let authorization {
+            try await authorization(userInitiated)
+            return
+        }
         switch SFSpeechRecognizer.authorizationStatus() {
         case .authorized:
             return
