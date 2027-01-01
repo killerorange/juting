@@ -75,7 +75,6 @@ final class AppContainer {
 
         themeStore = ThemeStore()
         appIconStore = AppIconStore()
-        appIconStore.restore()
         skipSettingsStore = SkipSettingsStore()
         sourceEnabledStore = SourceEnabledStore()
         shelfLayoutStore = ShelfLayoutStore()
@@ -83,19 +82,7 @@ final class AppContainer {
         // UI 自动测试种子（正式包不编译，见 UITestSeed.swift）
         UITestSeed.applyIfRequested(container: self)
         #endif
-        // Restore display identity before the first SwiftUI frame, like Coda's
-        // persistent player state. Network queue restoration remains asynchronous.
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
-           !ProcessInfo.processInfo.arguments.contains("-UITesting") {
-            var latestHistory = FetchDescriptor<HistoryModel>(
-                predicate: HistoryModel.visibleHistory,
-                sortBy: [SortDescriptor(\.updatedAt, order: .reverse)])
-            latestHistory.fetchLimit = 1
-            if let latest = try? ctx.fetch(latestHistory).first {
-                playbackManager.seedRestoredMiniPlayer(album: latest.toAlbum(), chapterTitle: latest.chapterTitle)
-                PlayerArtworkStore.shared.restore(url: latest.coverUrl, source: latest.src)
-            }
-        }
+
     }
 }
 
