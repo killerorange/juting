@@ -87,19 +87,19 @@ struct DownloadsScreen: View {
         .contentMargins(.bottom, 96, for: .scrollContent)
         .navigationTitle("下载")
         .navigationBarTitleDisplayMode(.inline)
-        .jutingDeleteConfirm(
-            isPresented: Binding(
-                get: { bookToDelete != nil },
-                set: { if !$0 { bookToDelete = nil } }),
-            title: "删除全部下载？",
-            message: "",
-            showsMessage: false,
-            translucent: true
-        ) {
-            if let group = bookToDelete {
-                manager.delete(ids: Set(group.records.map(\.id)))
+        // 照抄橘读 ShelfView「删除这本书？」：系统 .alert 原生液态玻璃，
+        // 无小字副文（用户明确不要）。
+        .alert("删除全部下载？", isPresented: Binding(
+            get: { bookToDelete != nil },
+            set: { if !$0 { bookToDelete = nil } }
+        )) {
+            Button("删除", role: .destructive) {
+                if let group = bookToDelete {
+                    manager.delete(ids: Set(group.records.map(\.id)))
+                }
+                bookToDelete = nil
             }
-            bookToDelete = nil
+            Button("取消", role: .cancel) { bookToDelete = nil }
         }
     }
 
