@@ -140,10 +140,6 @@ struct MiniPlayerBar: View {
                             }
                         }
                     }
-                    Button("听完本章") {
-                        pm?.applySleepTimer(
-                            config: SleepTimerConfig(mode: .endOfChapter))
-                    }
                     Button("30 分钟") {
                         pm?.applySleepTimer(
                             config: SleepTimerConfig(mode: .countdown, minutes: 30))
