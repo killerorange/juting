@@ -1,118 +1,34 @@
 import SwiftUI
 
-/// build 21 · 反馈 1：定时关闭弹窗。
-/// build 20 只修了 applySleepTimer 的模式逻辑（SleepTimerTests 已覆盖），
-/// 本弹窗只做接线：三模式 UI（播完当前章 / 倒计时 / 定点）写入 PlaybackManager.sleepConfig。
+/// Compatibility sheet using the same single-level countdown choices as Coda SleepTimerMenu.
 struct SleepTimerSheet: View {
     @Binding var config: SleepTimerConfig
     let onApply: (SleepTimerConfig) -> Void
     @Environment(\.dismiss) private var dismiss
 
-    @State private var draftMode: SleepTimerMode = .off
-    @State private var draftCount = 1
-    @State private var draftMinutes: Int = 30
-    @State private var draftMinuteOfDay: Int = 23 * 60
-
-    private let minutePresets = [5, 10, 15, 30, 45, 60, 90]
-
     var body: some View {
         NavigationStack {
             List {
-                modeSection
-                if draftMode == .endOfChapter {
-                    Picker("听完后停止", selection: $draftCount) {
-                        ForEach(1...3, id: \.self) { Text("\($0) 章").tag($0) }
-                    }
+                ForEach([15, 30, 45, 60, 90], id: \.self) { minutes in
+                    Button("\(minutes) 分钟") { apply(minutes: minutes) }
+                        .checkmark(config.mode == .countdown && config.minutes == minutes)
                 }
-                if draftMode == .countdown { countdownSection }
-                if draftMode == .scheduledTime { scheduledSection }
+                if config.mode != .off {
+                    Button("取消睡眠定时", role: .destructive) { apply(minutes: nil) }
+                }
             }
-            .navigationTitle("定时关闭")
+            .navigationTitle("睡眠定时")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成", action: applyDraft)
-                }
-            }
-        }
-        .onAppear(perform: loadDraftFromConfig)
-    }
-
-    /// build 21 CI 返修：原 List 单表达式过大导致类型检查超时——拆为三个小节属性 + 两个动作方法。
-    private var modeSection: some View {
-        Section("模式") {
-            modeRow(.off, title: "关闭", detail: "不启用定时")
-            modeRow(.endOfChapter, title: "按章节", detail: "听完 1 至 3 章后停止")
-            modeRow(.countdown, title: "倒计时", detail: "分钟后停止")
-            modeRow(.scheduledTime, title: "定点", detail: "到指定时刻停止")
         }
     }
 
-    private var countdownSection: some View {
-        Section("倒计时时长（分钟）") {
-            ForEach(minutePresets, id: \.self) { m in
-                minuteRow(m)
-            }
-        }
-    }
-
-    private func minuteRow(_ m: Int) -> some View {
-        let selected = draftMinutes == m
-        return Button("\(m) 分钟") {
-            draftMinutes = m
-        }
-        .checkmark(selected)
-        .buttonStyle(.pressable)
-        .listRowBackground(Color.clear)
-    }
-
-    private var scheduledSection: some View {
-        Section("定点时刻") {
-            Picker("时刻", selection: $draftMinuteOfDay) {
-                // CI 返修：StrideTo<Int> 不满足 RandomAccessCollection，包 Array 后再入 ForEach
-                ForEach(Array(stride(from: 0, to: 24 * 60, by: 15)), id: \.self) { total in
-                    Text(String(format: "%02d:%02d", total / 60, total % 60)).tag(total)
-                }
-            }
-            .pickerStyle(.wheel)
-        }
-    }
-
-    private func applyDraft() {
-        var c = config
-        c.mode = draftMode
-        c.chapters = draftCount
-        c.minutes = draftMinutes
-        c.minuteOfDay = draftMinuteOfDay
-        config = c
-        onApply(c)
+    private func apply(minutes: Int?) {
+        var draft = config
+        draft.mode = minutes == nil ? .off : .countdown
+        if let minutes { draft.minutes = minutes }
+        config = draft
+        onApply(draft)
         dismiss()
-    }
-
-    private func loadDraftFromConfig() {
-        draftCount = max(1, config.chapters)
-        draftMode = config.mode
-        if config.minutes > 0 { draftMinutes = config.minutes }
-        if config.minuteOfDay > 0 { draftMinuteOfDay = config.minuteOfDay }
-    }
-
-    private func modeRow(_ mode: SleepTimerMode, title: String, detail: String) -> some View {
-        let selected = draftMode == mode
-        return Button {
-            draftMode = mode
-        } label: {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                    Text(detail).font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-            }
-            .contentShape(Rectangle())
-        }
-        .checkmark(selected)
-        .buttonStyle(.pressable)
-        .listRowBackground(Color.clear)
     }
 }
 
