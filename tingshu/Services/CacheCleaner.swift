@@ -10,7 +10,7 @@ import Foundation
 /// - Caches/YtysxsCache（悦听章节列表 24h 磁盘缓存；清后下次进书重拉，等价于强制刷新）。
 ///   橘听可选源只剩听友，但 YtysxsAdapter 代码仍在且存量书架的悦听书
 ///   详情/播放仍可达、会写此目录，故保留清理，勿当残留删（删了漏清存量缓存）；
-/// - URLCache.shared 的磁盘+内存缓存（封面图片，由 CoverImageCache 共用）。
+/// - CoverImageCache 的专用 CoverImages 缓存，以及通用 URLCache.shared。
 ///
 /// 设计要点：统计与清理走同一组目录，口径一致；删除失败静默跳过。
 enum CacheCleaner {
@@ -36,6 +36,7 @@ enum CacheCleaner {
             }
         }
         total += Int64(URLCache.shared.currentDiskUsage)
+        total += Int64(CoverImageCache.shared.diskUsage)
         return total
     }
 
@@ -51,6 +52,7 @@ enum CacheCleaner {
             }
         }
         URLCache.shared.removeAllCachedResponses()
+        CoverImageCache.shared.clearAll()
         return max(0, before - cacheSizeBytes())
     }
 
