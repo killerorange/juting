@@ -32,10 +32,10 @@ final class TranscriptIntegrityTests: XCTestCase {
             TranscriptTextRun(text: "嫡系"),
             TranscriptTextRun(text: "。", startMs: 1800, endMs: 1900)
         ], startMs: 0, endMs: 2000)
-        XCTAssertEqual(pieces.map(.text).joined(), "培养嫡系。")
+        XCTAssertEqual(pieces.map(\.text).joined(), "培养嫡系。")
         XCTAssertEqual(pieces[1].startMs, 1400)
         XCTAssertEqual(pieces[1].endMs, 1800)
-        XCTAssertEqual(TranscriptLogic.buildSentences(from: pieces).map(.text).joined(), "培养嫡系。")
+        XCTAssertEqual(TranscriptLogic.buildSentences(from: pieces).map(\.text).joined(), "培养嫡系。")
     }
 
     func testInvalidAndOverlappingTimesNeverReorderOrDeleteWords() {
@@ -45,9 +45,9 @@ final class TranscriptIntegrityTests: XCTestCase {
             TranscriptTextRun(text: "培养", startMs: 500, endMs: 900),
             TranscriptTextRun(text: "嫡系")
         ], startMs: 0, endMs: 3000)
-        XCTAssertEqual(pieces.map(.text).joined(), "培养嫡系培养嫡系")
+        XCTAssertEqual(pieces.map(\.text).joined(), "培养嫡系培养嫡系")
         let sentences = TranscriptLogic.buildSentences(from: pieces)
-        XCTAssertEqual(sentences.map(.text).joined(), "培养嫡系培养嫡系")
+        XCTAssertEqual(sentences.map(\.text).joined(), "培养嫡系培养嫡系")
         let times = sentences.flatMap { $0.characterTimings ?? [] }
         XCTAssertEqual(times.count, 8)
         for (a, b) in zip(times, times.dropFirst()) { XCTAssertLessThanOrEqual(a.endMs, b.startMs) }
@@ -60,14 +60,14 @@ final class TranscriptIntegrityTests: XCTestCase {
             TranscriptTextAnchor(range: NSRange(location: 5, length: 2), startMs: 1500, endMs: 1900),
             TranscriptTextAnchor(range: NSRange(location: NSNotFound, length: 8), startMs: 0, endMs: 1)
         ], startMs: 0, endMs: 3000)
-        XCTAssertEqual(pieces.map(.text).joined(), text)
-        XCTAssertEqual(TranscriptLogic.buildSentences(from: pieces).map(.text).joined(), text)
+        XCTAssertEqual(pieces.map(\.text).joined(), text)
+        XCTAssertEqual(TranscriptLogic.buildSentences(from: pieces).map(\.text).joined(), text)
     }
 
     func testLongTextAndRepeatedWordsAreNotDeduplicatedOrTruncated() {
         let text = String(repeating: "培养嫡系，嫡系培养。", count: 1500)
         let sentences = TranscriptLogic.buildSentences(from: [piece(text, 0, 1_500_000)])
-        XCTAssertEqual(sentences.map(.text).joined(), text)
+        XCTAssertEqual(sentences.map(\.text).joined(), text)
         XCTAssertEqual(sentences.flatMap { $0.characterTimings ?? [] }.count, text.count)
     }
 
@@ -104,7 +104,7 @@ final class TranscriptIntegrityTests: XCTestCase {
             if range.startMs == 100_000 { return [] } // A successful FINAL silence.
             return [self.piece(range.startMs == 0 ? "培养" : "嫡系", range.startMs, range.endMs)]
         }
-        XCTAssertEqual(pieces.map(.text).joined(), "培养嫡系")
+        XCTAssertEqual(pieces.map(\.text).joined(), "培养嫡系")
         let counts = await attempts.counts
         XCTAssertEqual(counts[50_000], 2)
     }
@@ -143,14 +143,14 @@ final class TranscriptIntegrityTests: XCTestCase {
             box.receive(pieces: [piece("培养嫡系")], isFinal: true, error: nil)
             box.timeout()
         }
-        XCTAssertEqual(result.map(.text).joined(), "培养嫡系")
+        XCTAssertEqual(result.map(\.text).joined(), "培养嫡系")
     }
 
     func testThrottlePublishesLastSameSentenceGrowthWithoutAnotherCallback() async {
         let first = expectation(description: "first preview")
         let tail = expectation(description: "trailing preview")
         let gate = TranscriptProgressGate(interval: 0.1) { _, _, _, pieces in
-            switch pieces?.map(.text).joined() {
+            switch pieces?.map(\.text).joined() {
             case "培养": first.fulfill()
             case "培养嫡系": tail.fulfill()
             default: break
@@ -165,7 +165,7 @@ final class TranscriptIntegrityTests: XCTestCase {
     func testStatusOnlyUpdatePreservesPendingTextAndCloseSuppressesLatePreview() async {
         let tail = expectation(description: "pending text survives status update")
         let gate = TranscriptProgressGate(interval: 0.1) { _, _, _, pieces in
-            if pieces?.map(.text).joined() == "培养嫡系" { tail.fulfill() }
+            if pieces?.map(\.text).joined() == "培养嫡系" { tail.fulfill() }
         }
         gate.submit(progress: 0.1, message: "生成中", pieces: [piece("培养")])
         gate.submit(progress: 0.2, message: "生成中", pieces: [piece("培养嫡系")])
