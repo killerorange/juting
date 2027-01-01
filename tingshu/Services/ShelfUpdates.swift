@@ -16,6 +16,16 @@ final class ShelfUpdates {
         }
     }
     static let maxNewChapters = 5
+
+    /// 追更提醒开关（按书）：默认开启，关掉后不再检查/标注该书更新。
+    static func followReminderEnabled(key: String, defaults: UserDefaults = .standard) -> Bool {
+        !defaults.bool(forKey: "follow_reminder_off_" + key)
+    }
+
+    static func setFollowReminder(enabled: Bool, key: String, defaults: UserDefaults = .standard) {
+        defaults.set(!enabled, forKey: "follow_reminder_off_" + key)
+        if !enabled { defaults.set(0, forKey: "new_" + key) }
+    }
     /// 追更检查节流：启动查一次，之后进书架至少间隔 6 小时才再查。
     static let minCheckInterval: TimeInterval = 6 * 3600
 
@@ -94,7 +104,8 @@ final class ShelfUpdates {
         for (book, prior) in snapshot {
             if Task.isCancelled { break }
             let key = book.listeningKey
-            guard book.source != "import", checked.insert(key).inserted,
+            guard book.source != "import", followReminderEnabled(key: key, defaults: defaults),
+                  checked.insert(key).inserted,
                   await eligible(book),
                   let list = try? await load(book), !list.isEmpty,
                   await eligible(book) else { continue }
