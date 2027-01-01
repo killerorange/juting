@@ -56,17 +56,17 @@ enum LaunchPreloader {
         Task.detached(priority: .utility) {
             try? DiskDiscoverCache().saveSection("tingyou|recommend", albums: albums)
         }
-        // 预取首屏封面（前 12 本约四行）：CoverImageCache 自带
-        // 同 URL 去重与 6 并发闸门，用户切到发现页时直接命中。
+        // 保留可选发现预热入口，但不在启动时调用。即使将来启用，
+        // 也只提交六张低优先级候选，受总六并发/最多一个预取限制。
         // 不等封面下完才返回数据——搭预热请求的发现页先上书单，
         // 封面随后逐张补齐（与正常加载同一体验）。
         Task {
             await withTaskGroup(of: Void.self) { group in
-                for album in albums.prefix(12) {
+                for album in albums.prefix(6) {
                     guard let cover = album.coverUrl, let url = URL(string: cover) else { continue }
                     let source = album.source
                     group.addTask {
-                        _ = await CoverImageCache.shared.image(for: url, source: source)
+                        _ = await CoverImageCache.shared.image(for: url, source: source, priority: .prefetch)
                     }
                 }
             }
