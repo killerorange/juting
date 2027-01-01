@@ -2,6 +2,27 @@ import SwiftUI
 import SwiftData
 
 struct ShelfScreen: View {
+    var embedded = false
+    @State private var isMounted = false
+
+    var body: some View {
+        Group {
+            if isMounted {
+                ShelfLibraryContent(embedded: embedded)
+            } else {
+                Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityLabel("书架")
+            }
+        }
+        .task {
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            isMounted = true
+        }
+    }
+}
+
+private struct ShelfLibraryContent: View {
     /// v1.3.0 听书页分段内嵌：标题/导航由听书页统一提供。
     var embedded = false
     @Query(sort: \FavoriteModel.createdAt, order: .reverse) private var favorites: [FavoriteModel]
@@ -117,7 +138,7 @@ struct ShelfScreen: View {
         let _ = ListeningLibrary.shared.revision
         let lookup = Dictionary(histories.map { ($0.toAlbum().listeningKey, $0) }, uniquingKeysWith: { a, _ in a })
         if books.isEmpty {
-            ContentUnavailableView("还没有收藏", systemImage: "books.vertical", description: Text("去「搜索」找书，在播放器点爱心收藏到书架"))
+            ContentUnavailableView("还没有收藏", systemImage: "books.vertical", description: Text("去「搜索」找书，在播放器点星星收藏到书架"))
         } else {
             GeometryReader { geometry in
                 ScrollView {
