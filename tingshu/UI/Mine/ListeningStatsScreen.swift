@@ -20,6 +20,7 @@ struct ListeningTrendScreen: View {
     @State private var pendingDelete: BookStat? = nil
     // 分享图用 item 驱动 sheet：图片与呈现同一状态，避免 isPresented 先弹空 sheet 白屏。
     @State private var shareItem: ShareImageItem? = nil
+    @State private var isPreparingShare = false
     @State private var refreshTick = 0
     @State private var avatarStore = ProfileAvatarStore.shared
 
@@ -70,17 +71,7 @@ struct ListeningTrendScreen: View {
                     statCard(title: "收听书籍", value: "\(listenedBookCount) 本")
                 }
 
-                if currentBars.contains(where: { $0.ms > 0 }) {
-                    chart
-                } else {
-                    Text("这个区间还没有收听记录")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                        .padding(.vertical, 24)
-                }
-                if period == .day {
-                    Text("小时统计从本版开始记录，此前时段为 0。")
-                        .font(.caption2).foregroundStyle(.tertiary)
-                }
+                chart
 
                 if !ranking.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
@@ -114,18 +105,29 @@ struct ListeningTrendScreen: View {
             .padding(16)
             .padding(.bottom, 72) // 避开迷你播放条
         }
+        .background(Color(uiColor: .systemGroupedBackground))
         .navigationTitle("收听统计")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
-                    if let image = renderShareImage() {
-                        shareItem = ShareImageItem(image: image)
+                    guard !isPreparingShare else { return }
+                    isPreparingShare = true
+                    Task { @MainActor in
+                        defer { isPreparingShare = false }
+                        if let image = await renderShareImage() {
+                            shareItem = ShareImageItem(image: image)
+                        }
                     }
                 } label: {
-                    Image(systemName: "square.and.arrow.up")
+                    if isPreparingShare {
+                        ProgressView()
+                    } else {
+                        Image(systemName: "square.and.arrow.up")
+                    }
                 }
-                .accessibilityLabel("分享统计")
+                .disabled(isPreparingShare)
+                .accessibilityLabel(isPreparingShare ? "正在准备分享图" : "分享统计")
             }
         }
         .sheet(item: $shareItem) { item in
@@ -163,8 +165,7 @@ struct ListeningTrendScreen: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 14)
-        .background(Color(uiColor: .secondarySystemBackground),
-                    in: RoundedRectangle(cornerRadius: 14))
+        .modifier(StatisticsCardStyle())
     }
 
     // MARK: - 周期切换与翻期
@@ -253,7 +254,7 @@ struct ListeningTrendScreen: View {
         switch period {
         case .day:
             // 日档按 2 小时聚合 12 根宽柱（24 根细柱太密不好看）：
-            // 小时桶两两相加，标签 0/6/12/18时对齐对应柱。
+            // 小时桶两两相加；日档与分享图均不显示轴标签。
             let hourly = store?.hourlyMs ?? [:]
             let day = Self.dayKey(base)
             return (0..<12).map { i in
@@ -261,7 +262,7 @@ struct ListeningTrendScreen: View {
                 let ms = (hourly[String(format: "%@-%02d", day, h)] ?? 0)
                     + (hourly[String(format: "%@-%02d", day, h + 1)] ?? 0)
                 return Bar(id: i,
-                    label: [0, 6, 12, 18].contains(h) ? "\(h)时" : "",
+                    label: "",
                     detailLabel: "\(h):00 – \(h + 2):00",
                     ms: ms)
             }
@@ -304,44 +305,31 @@ struct ListeningTrendScreen: View {
 
     private var chart: some View {
         let bars = currentBars
-        let maxMs = max(bars.map(\.ms).max() ?? 0, 1)
         let selected = selectedBar.flatMap { id in bars.first { $0.id == id } }
             ?? bars.first { $0.id == defaultBarId }
             ?? bars.last
-        return VStack(spacing: 6) {
-            // 点选气泡：照橘读，蓝色底白字
-            GeometryReader { geo in
-                if let selected, let idx = bars.firstIndex(where: { $0.id == selected.id }),
-                   !bars.isEmpty {
-                    let center = geo.size.width * (CGFloat(idx) + 0.5) / CGFloat(bars.count)
-                    Text("\(selected.detailLabel) · \(Self.durationText(selected.ms))")
-                        .font(.caption.bold()).foregroundStyle(.white)
-                        .padding(.horizontal, 10).padding(.vertical, 4)
-                        .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 7))
-                        .fixedSize()
-                        .position(x: min(max(center, 62), geo.size.width - 62), y: 12)
-                }
-            }
-            .frame(height: 28)
-            HStack(alignment: .bottom, spacing: bars.count > 14 ? 2 : 6) {
-                ForEach(bars) { bar in
-                    VStack(spacing: 4) {
-                        RoundedRectangle(cornerRadius: bars.count <= 12 ? 5 : 3)
-                            .fill(bar.ms > 0 ? Color.accentColor : Color(uiColor: .systemGray5))
-                            .frame(height: max(4, 110 * CGFloat(bar.ms) / CGFloat(maxMs)))
-                        if !bar.label.isEmpty {
-                            Text(bar.label).font(.caption2).foregroundStyle(.secondary)
-                                .lineLimit(1).minimumScaleFactor(0.6)
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
-                    }
+        return VStack(spacing: 12) {
+            // Reserve a width-constrained row: bubbles cannot cover the plot or escape the card.
+            if let selected {
+                Text("\(selected.detailLabel) · \(Self.durationText(selected.ms))")
+                    .font(.caption.bold())
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.accentColor, in: Capsule())
                     .frame(maxWidth: .infinity)
-                    .contentShape(Rectangle())
-                    .onTapGesture { selectedBar = bar.id }
-                }
             }
-            .frame(height: 140, alignment: .bottom)
+            StatisticsBarPlot(bars: bars, selectedID: selected?.id) { id in
+                selectedBar = id
+            }
+            if !bars.contains(where: { $0.ms > 0 }) {
+                Text("这个区间还没有收听记录")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
+        .padding(16)
+        .modifier(StatisticsCardStyle())
     }
 
     /// 未点选时默认选中当前时段的柱子（本期=现在，往期=该期最后一根）。
@@ -476,7 +464,7 @@ struct ListeningTrendScreen: View {
     // MARK: - 分享图
 
     @MainActor
-    private func renderShareImage() -> UIImage? {
+    private func renderShareImage() async -> UIImage? {
         let rangeTitle: String = switch period {
         case .day: "今日 · \(periodTitle)"
         case .week: "本周 · \(periodTitle)"
@@ -484,7 +472,8 @@ struct ListeningTrendScreen: View {
         case .year: "本年 · \(periodTitle)"
         case .all: "全部收听"
         }
-        let card = ShareCardView(
+        // Snapshot displayed values before awaiting artwork downloads.
+        var card = ShareCardView(
             name: profileName,
             signature: profileSignature,
             avatarImage: avatarStore.image,
@@ -493,6 +482,24 @@ struct ListeningTrendScreen: View {
             daysText: "收听 \(store?.listeningDays ?? 0) 天 · 连续收听 \(store?.streakDays ?? 0) 天",
             bars: currentBars,
             topBooks: Array(ranking.prefix(10)))
+        // Coda ListeningReportShareSheet.render: preload before ImageRenderer.
+        // The existing cache retains source-specific Referer headers.
+        let requests = card.topBooks.compactMap { book -> (String, URL, String)? in
+            guard let raw = book.coverUrl, let url = URL(string: raw),
+                  ["https", "http"].contains(url.scheme?.lowercased() ?? "") else { return nil }
+            return (book.key, url, String(book.key.prefix { $0 != ":" }))
+        }
+        var images: [String: UIImage] = [:]
+        await withTaskGroup(of: (String, UIImage?).self) { group in
+            for (key, url, source) in requests {
+                group.addTask {
+                    (key, await CoverImageCache.shared.image(for: url, source: source))
+                }
+            }
+            for await (key, image) in group { images[key] = image }
+        }
+        guard !Task.isCancelled else { return nil }
+        card.coverImages = images
         let renderer = ImageRenderer(content: card)
         renderer.scale = 3
         return renderer.uiImage
@@ -531,6 +538,7 @@ private struct ShareCardView: View {
     let daysText: String
     let bars: [ListeningTrendScreen.Bar]
     let topBooks: [ListeningTrendScreen.BookStat]
+    var coverImages: [String: UIImage] = [:]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 28) {
@@ -555,24 +563,28 @@ private struct ShareCardView: View {
                     Text("单书排行").font(.headline)
                     ForEach(Array(topBooks.enumerated()), id: \.element.id) { i, book in
                         HStack(spacing: 12) {
-                            Text("\(i + 1). \(book.title)")
+                            Text("\(i + 1)")
+                                .font(.system(size: 14, weight: .bold, design: .rounded))
+                                .monospacedDigit()
+                                .frame(width: 18)
+                            shareCover(for: book)
+                            Text(book.title)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             Text(ListeningTrendScreen.durationText(book.periodMs))
                                 .foregroundStyle(.secondary)
+                                .monospacedDigit()
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
                                 .layoutPriority(1)
+                                .frame(minWidth: 72, alignment: .trailing)
                         }
                         .font(.subheadline)
-                        .frame(height: 22)
+                        .frame(minHeight: 34)
                     }
                 }
             }
-            Text("橘听 · 收听统计")
-                .font(.caption).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity)
         }
         .padding(36)
         .frame(width: 450)
@@ -581,28 +593,81 @@ private struct ShareCardView: View {
     }
 
     private var barChart: some View {
-        let maxMs = max(bars.map(\.ms).max() ?? 0, 1)
-        return HStack(alignment: .bottom, spacing: bars.count > 14 ? 2 : 8) {
+        StatisticsBarPlot(bars: bars)
+            .padding(16)
+            .modifier(StatisticsCardStyle())
+    }
+
+    private func shareCover(for book: ListeningTrendScreen.BookStat) -> some View {
+        Group {
+            if let image = coverImages[book.key] {
+                Image(uiImage: image).resizable().scaledToFill()
+            } else {
+                Color(uiColor: .systemGray5)
+                    .overlay { Image(systemName: "book.closed").foregroundStyle(.secondary) }
+            }
+        }
+        // Coda ListeningReportShareCard TOP row: 34pt cover, 7pt radius.
+        .frame(width: 34, height: 34)
+        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .accessibilityHidden(true)
+    }
+}
+
+/// Coda ReportCard panel geometry; white in light appearance, adaptive in dark.
+private struct StatisticsCardStyle: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .background(Color(uiColor: .secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .shadow(color: .black.opacity(0.05), radius: 8, y: 3)
+    }
+}
+
+/// Shared by the interactive page and exported card across every period.
+private struct StatisticsBarPlot: View {
+    let bars: [ListeningTrendScreen.Bar]
+    var selectedID: Int? = nil
+    var onSelect: ((Int) -> Void)? = nil
+
+    var body: some View {
+        let peak = max(bars.map(\.ms).max() ?? 0, 1)
+        let showsLabels = bars.contains { !$0.label.isEmpty }
+        HStack(alignment: .bottom, spacing: bars.count > 14 ? 2 : 6) {
             ForEach(bars) { bar in
                 VStack(spacing: 6) {
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(bar.ms == 0 ? Color(uiColor: .systemGray5)
-                              : bar.ms == maxMs ? Color.accentColor
-                              : Color.accentColor.opacity(0.35))
-                        .frame(height: max(6, 110 * CGFloat(bar.ms) / CGFloat(maxMs)))
-                    if bars.count <= 14, !bar.label.isEmpty {
-                        Text(bar.label).font(.caption2).foregroundStyle(.secondary)
-                            .lineLimit(1).minimumScaleFactor(0.6)
-                            .fixedSize(horizontal: true, vertical: false)
+                    ZStack(alignment: .bottom) {
+                        if bar.ms > 0 {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(LinearGradient(
+                                    colors: [Color.accentColor, Color.accentColor.opacity(0.4)],
+                                    startPoint: .top, endPoint: .bottom))
+                                .opacity(selectedID == nil || selectedID == bar.id ? 1 : 0.6)
+                                .frame(maxWidth: 34)
+                                .frame(height: max(4, 110 * CGFloat(bar.ms) / CGFloat(peak)))
+                        } else {
+                            Circle().fill(Color(uiColor: .systemGray4))
+                                .frame(width: 4, height: 4)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 110, alignment: .bottom)
+                    if showsLabels {
+                        Text(bar.label.isEmpty ? " " : bar.label)
+                            .font(.caption2).foregroundStyle(.secondary)
+                            .lineLimit(1).minimumScaleFactor(0.5)
+                            .frame(maxWidth: .infinity)
                     }
                 }
                 .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture { onSelect?(bar.id) }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(bar.detailLabel)，\(ListeningTrendScreen.durationText(bar.ms))")
+                .accessibilityAddTraits(onSelect == nil ? [] : .isButton)
+                .accessibilityAction { onSelect?(bar.id) }
             }
         }
-        .frame(height: 140, alignment: .bottom)
-        .padding(20)
-        .background(Color(uiColor: .secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 20))
     }
 }
 
