@@ -35,22 +35,24 @@ struct ContentView: View {
                 }
             }
             .tint(Color.accentColor) // 白蓝基调：底栏选中/链接/segmented 统一系统蓝
+            .modifier(MiniPlayerAccessory(
+                isEnabled: selectedTab != 2 && !miniPlayerHiddenForSelection,
+                onTap: { showPlayer = true }))
 
-            VStack {
-                Spacer()
-                // 搜索 Tab / 选择模式隐藏迷你播放条：此前抬高到搜索框上方
-                // 会挡结果列表，选择模式会与底部操作条叠层挡行；
-                // 隐藏只是不显示，播放不中断，离开后恢复。
-                if selectedTab != 2 && !miniPlayerHiddenForSelection {
-                    MiniPlayerBar(onTap: { showPlayer = true })
-                        // iOS 26 浮动底栏上方留呼吸间距，避免与底栏重叠。
-                        .padding(.bottom, 72)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+            // iOS 26 以下回退：legacyOverlay 悬浮胶囊，底距照 Coda
+            // FloatingChrome：bottomMargin 6 + tabBarHeight 64 + barSpacing 8。
+            // iOS 26 走系统 tabViewBottomAccessory（见下方 modifier），
+            // 尺寸/玻璃/与底栏间距由系统容器给，与 Coda 同形态。
+            if #unavailable(iOS 26.0) {
+                VStack {
+                    Spacer()
+                    if selectedTab != 2 && !miniPlayerHiddenForSelection {
+                        MiniPlayerBar(onTap: { showPlayer = true })
+                            .padding(.bottom, 78)
+                    }
                 }
+                .ignoresSafeArea(.keyboard)
             }
-            .animation(.easeInOut(duration: 0.25), value: selectedTab)
-            .animation(.easeInOut(duration: 0.25), value: miniPlayerHiddenForSelection)
-            .ignoresSafeArea(.keyboard)
         }
         .fullScreenCover(isPresented: $showPlayer) {
             PlayerScreen()
@@ -107,6 +109,10 @@ struct ContentView: View {
             updatedAt: nil, playCount: nil, available: true,
             source: latest.src, detailPath: latest.detailPath
         )
+        // 进入即显示：先用历史记录同步种子迷你条（书名/封面/章节），
+        // 目录网络拉取完成后再 prepareQueue 无缝接管，不等恢复才浮现。
+        container.playbackManager.seedRestoredMiniPlayer(
+            album: album, chapterTitle: latest.chapterTitle)
         let router = container.sourceRouter
         let planner = HistoryResumePlanner(fetchChapters: { src, albumId, detailPath in
             // sourceRouter 为非可选值（CI 编译错误修正：guard let 不成立），直接使用
@@ -145,5 +151,42 @@ struct ContentView: View {
                 silentWrite: true
             )
         }
+    }
+}
+
+
+/// 照 Coda IOSMiniPlayerAccessory：iOS 26 系统 bottom accessory 容器，
+/// placement 内嵌时 inlineAccessory（封面 30、无上下章/章节行），
+/// 展开时 bottomAccessory（封面 40、按钮 36/图标 20、padding h12 v6）。
+/// 搜索 Tab / 选择模式隐藏：26.1 用 isEnabled，26.0 条件内容。
+private struct MiniPlayerAccessory: ViewModifier {
+    let isEnabled: Bool
+    let onTap: () -> Void
+    func body(content: Content) -> some View {
+        if #available(iOS 26.1, *) {
+            content.tabViewBottomAccessory(isEnabled: isEnabled) { accessory }
+        } else if #available(iOS 26.0, *) {
+            content.tabViewBottomAccessory {
+                if isEnabled { accessory }
+            }
+        } else {
+            content
+        }
+    }
+    @ViewBuilder private var accessory: some View {
+        if #available(iOS 26.0, *) {
+            MiniPlayerAccessoryContent(onTap: onTap)
+        }
+    }
+}
+
+@available(iOS 26.0, *)
+private struct MiniPlayerAccessoryContent: View {
+    @Environment(\.tabViewBottomAccessoryPlacement) private var placement
+    let onTap: () -> Void
+    var body: some View {
+        MiniPlayerBar(onTap: onTap,
+                      presentation: placement == .inline
+                          ? .inlineAccessory : .bottomAccessory)
     }
 }
