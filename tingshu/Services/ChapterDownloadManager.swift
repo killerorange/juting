@@ -68,6 +68,31 @@ final class ChapterDownloadManager {
     /// 在线播放闸门：当前章走网络流时暂停整章下载队列，避免与 AVPlayer
     /// 并发抢连接导致 -999；本地章/暂停/播完后由 PlaybackManager 打开。
     private var playbackGateClosed = false
+    @ObservationIgnored private var networkRetries: [String: Int] = [:]
+    private var networkRetryTasks: [String: Task<Void, Never>] = [:]
+    var isWaitingForPlayback: Bool { playbackGateClosed }
+
+    func statusText(for record: Record) -> String {
+        switch record.state {
+        case .done: return "已下载，可离线收听"
+        case .failed: return record.errorMessage ?? "下载失败，点按重试"
+        case .pending:
+            if networkRetryTasks[record.id] != nil {
+                return "网络不稳定，等待自动重试（\(networkRetries[record.id] ?? 1)/3）"
+            }
+            if playbackGateClosed && !gateBypassIds.contains(record.id) {
+                return "等待在线播放结束，避免抢占播放网络"
+            }
+            let pending = records.filter { $0.state == .pending }
+            let place = (pending.firstIndex { $0.id == record.id } ?? 0) + 1
+            return "等待下载 · 队列第 \(place) 章"
+        case .downloading:
+            if playbackGateClosed && activeId == record.id && !gateBypassIds.contains(record.id) {
+                return "下载已暂停，在线播放结束后继续"
+            }
+            return "正在下载 · \(Int(min(1, max(0, record.progress)) * 100))%"
+        }
+    }
     /// 手动文稿下载例外槽：用户点「生成文稿」的本章下载可低优先级与
     /// 在线流并发（单独一个槽，不占正常队列）；预缓存/自动下载/普通
     /// 下载仍受闸门约束，v1.0.8 防 -999 口径不变。
@@ -187,6 +212,7 @@ final class ChapterDownloadManager {
                 processNext()
                 return
             }
+            networkRetries[id] = nil
             records[i].state = .pending
             records[i].progress = 0
             records[i].errorMessage = nil
@@ -233,6 +259,8 @@ final class ChapterDownloadManager {
     func retry(id: String) {
         guard let i = records.firstIndex(where: { $0.id == id }),
               records[i].state == .failed else { return }
+        networkRetryTasks.removeValue(forKey: id)?.cancel()
+        networkRetries[id] = nil
         records[i].state = .pending
         records[i].progress = 0
         records[i].errorMessage = nil
@@ -241,6 +269,8 @@ final class ChapterDownloadManager {
     }
 
     func delete(id: String) {
+        networkRetryTasks.removeValue(forKey: id)?.cancel()
+        networkRetries[id] = nil
         if activeId == id {
             activeTask?.cancel()
             activeTask = nil
@@ -305,7 +335,11 @@ final class ChapterDownloadManager {
             bypassToken = nil
         }
         gateBypassIds.subtract(ids)
-        for id in ids { delegate?.invalidate(id: id) }
+        for id in ids {
+            delegate?.invalidate(id: id)
+            networkRetryTasks.removeValue(forKey: id)?.cancel()
+            networkRetries[id] = nil
+        }
         var folders: Set<URL> = []
         var failedIds: Set<String> = []
         for record in records where ids.contains(record.id) {
@@ -342,14 +376,14 @@ final class ChapterDownloadManager {
         guard repository != nil else { return }
         // 正常槽：闸门开时按队列顺序逐章下载（口径不变）。
         if !playbackGateClosed, activeTask == nil, activeId == nil,
-           let i = records.firstIndex(where: { $0.state == .pending }) {
+           let i = records.firstIndex(where: { $0.state == .pending && networkRetryTasks[$0.id] == nil }) {
             startDownload(at: i, isBypass: false)
         }
         // 例外槽：手动文稿下载低优先级并发，闸门关/正常槽被占也能跑，
         // 一次只跑一章，不与预缓存/自动下载叠加。
         if bypassTask == nil, bypassId == nil,
            let i = records.firstIndex(where: {
-               $0.state == .pending && gateBypassIds.contains($0.id)
+               $0.state == .pending && networkRetryTasks[$0.id] == nil && gateBypassIds.contains($0.id)
            }) {
             startDownload(at: i, isBypass: true)
         }
@@ -411,23 +445,26 @@ final class ChapterDownloadManager {
                                    chapterTitle: record.chapterTitle)
                 task.resume()
             } catch {
-                finish(id: record.id, token: token, errorMessage: "下载失败，请重试")
+                finish(id: record.id, token: token,
+                       errorMessage: UserFacingNetworkError.message(for: error),
+                       retryable: RetryConfig.isConnectionError(error) || error is ConnectionRetryExhaustedError)
             }
         }
     }
 
     fileprivate func updateProgress(id: String, token: UUID, fraction: Double) {
+        guard fraction.isFinite else { return }
         guard (activeId == id && activeToken == token)
                 || (bypassId == id && bypassToken == token),
               let i = records.firstIndex(where: { $0.id == id }) else { return }
         // 节流：didWriteData 回调很密，records 每次变更都会牵连详情页章节表与
         // 下载整页重绘；进度变化不足 2% 不写（完成态由 finish 置 1）。
         guard fraction >= 1 || abs(fraction - records[i].progress) >= 0.02 else { return }
-        records[i].progress = fraction
+        records[i].progress = min(1, max(0, fraction))
     }
 
     fileprivate func finish(id: String, token: UUID, fileURL: URL? = nil,
-                            errorMessage: String? = nil) {
+                            errorMessage: String? = nil, retryable: Bool = false) {
         // 旧 attempt 的迟到回调（删后立刻重下同章）不得误伤新记录
         guard activeToken == token || bypassToken == token else {
             // 回调线程已落盘但记录已被删/重下：清掉孤儿文件，
@@ -449,7 +486,9 @@ final class ChapterDownloadManager {
             bypassId = nil
             bypassToken = nil
         }
-        gateBypassIds.remove(id)
+        let attempts = networkRetries[id] ?? 0
+        let willRetry = fileURL == nil && retryable && attempts < 3
+        if !willRetry { gateBypassIds.remove(id) }
         guard let i = records.firstIndex(where: { $0.id == id }) else {
             processNext()
             return
@@ -461,10 +500,24 @@ final class ChapterDownloadManager {
             records[i].fileSize = (try? FileManager.default
                 .attributesOfItem(atPath: fileURL.path)[.size] as? Int64) ?? 0
             records[i].errorMessage = nil
+            networkRetries[id] = nil
         } else {
             // 用户主动删除触发的取消不算失败（记录已不在上面就返回了）
-            records[i].state = .failed
-            records[i].errorMessage = errorMessage ?? "保存下载文件失败，请重试"
+            records[i].state = willRetry ? .pending : .failed
+            records[i].errorMessage = (errorMessage ?? "保存下载文件失败，请重试")
+                + (retryable && !willRetry ? "（已自动重试 3 次）" : "")
+            if willRetry {
+                // Coda DownloadManager.fail: bounded 1/2/4 second network backoff.
+                networkRetries[id] = attempts + 1
+                let delays = [1, 2, 4]
+                networkRetryTasks[id] = Task { @MainActor [weak self] in
+                    do { try await Task.sleep(for: .seconds(delays[attempts])) } catch { return }
+                    guard !Task.isCancelled, let self else { return }
+                    self.networkRetryTasks[id] = nil
+                    guard self.records.contains(where: { $0.id == id && $0.state == .pending }) else { return }
+                    self.processNext()
+                }
+            }
         }
         rebuildIndex()
         saveRecords()
@@ -728,10 +781,10 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
         unregister(task)
         // 用户删除触发的取消：记录已删且注册已 invalidate，通常走不到这里；
         // 走到也由 finish 的 token 校验兜底。
-        let message = (error as? URLError)?.code == .cancelled
-            ? "下载已取消，请重试" : "下载失败，请重试"
+        let message = UserFacingNetworkError.message(for: error)
         Task { @MainActor [weak manager] in
-            manager?.finish(id: entry.id, token: entry.token, errorMessage: message)
+            manager?.finish(id: entry.id, token: entry.token, errorMessage: message,
+                            retryable: RetryConfig.isConnectionError(error))
         }
     }
 
