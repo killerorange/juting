@@ -9,13 +9,16 @@ import Speech
 /// 生成路径：
 /// - 已下载章节：下载完成自动生成；打开播放页时补生成（未授权不弹窗，
 ///   等用户点「生成文稿」再请求权限）。
-/// - 在线章节：用户点「生成文稿」先入现有下载队列。下载闸门与在线流
-///   互斥（v1.0.8 防 -999 的修复不回退）：在线播放中下载排队，暂停/
-///   播完/切到本地章后继续，不与当前流并发抢连接。取舍是文稿要等
-///   下载真正跑完，但播放不断流优先。
+/// - 在线章节：用户点「生成文稿」先入现有下载队列，手动请求插队到
+///   下载队列最前，并以低优先级任务与在线流并发下载（仅此手动文稿
+///   下载例外；预缓存/自动下载仍受 v1.0.8 闸门约束不并发，防 -999
+///   的修复不回退）。低优先级让播放流优先占带宽。
 /// - 转写串行队列（一次一章，不抢 CPU/不触发系统识别并发限制），
-///   不阻塞播放；可取消（播放页取消钮、删下载连带取消并删文稿；
-///   切章只取消旧章「等下载」的在线生成，已下载章转写后台继续）。
+///   手动请求插队优先于自动生成；识别增量结果边生成边显示已识别
+///   句子，不必等整章完成。不阻塞播放；可取消（播放页取消钮、
+///   删下载连带取消并删文稿；切章只取消旧章「等下载」的在线生成，
+///   已下载章转写后台继续）。听当前章时预生成下一章（仅已下载章，
+///   自动低优先，不额外下载）。
 ///
 /// 引擎：iOS 26 SpeechAnalyzer 文件分析优先（.audioTimeRange 逐词/
 /// 逐字时间戳）；不可用/模型下载失败/文件读不了时降级 SFSpeech，
@@ -226,7 +229,7 @@ final class ChapterTranscriptManager {
         let album: Album
         let chapter: Chapter
         let position: Int
-        let userInitiated: Bool
+        var userInitiated: Bool
         var key: String {
             ChapterDownloadManager.key(src: album.source, albumId: album.albumId,
                                        chapterIdx: chapter.index)
@@ -235,6 +238,8 @@ final class ChapterTranscriptManager {
 
     private let store: TranscriptStore
     private(set) var phases: [String: Phase] = [:]
+    /// 边生成边显示：已识别句子（整章完成前先给播放页渲染）。
+    private(set) var partialSentences: [String: [TranscriptSentence]] = [:]
     @ObservationIgnored private var documents: [String: TranscriptDocument] = [:]
     /// 转写串行队列：一次只转一章（系统识别并发限制 + 不抢播放 CPU）。
     private var queue: [Job] = []
@@ -262,6 +267,20 @@ final class ChapterTranscriptManager {
         return nil
     }
 
+    /// 生成中的部分文稿（无完整文稿时播放页先显示已识别句子）。
+    func partialDocument(album: Album, chapter: Chapter) -> TranscriptDocument? {
+        let key = Self.key(album: album, chapter: chapter)
+        guard let sentences = partialSentences[key], !sentences.isEmpty else {
+            return nil
+        }
+        return TranscriptDocument(
+            source: album.source, albumId: album.albumId,
+            chapterIndex: chapter.index, chapterId: chapter.chapterId,
+            chapterTitle: chapter.title, engine: "partial",
+            createdAt: 0, durationMs: sentences.last?.endMs ?? 0,
+            sentences: sentences)
+    }
+
     func phase(album: Album, chapter: Chapter) -> Phase {
         let key = Self.key(album: album, chapter: chapter)
         if document(album: album, chapter: chapter) != nil { return .ready }
@@ -278,7 +297,23 @@ final class ChapterTranscriptManager {
             phases[key] = .ready
             return
         }
-        if case .generating = phases[key] ?? .idle { return }
+        if case .generating = phases[key] ?? .idle {
+            // 手动点已在自动生成的章：提升为手动优先（转写队列插队最前；
+            // 还在等下载的同步给下载队列插队+低优先级并发例外）。
+            if userInitiated {
+                if let i = queue.firstIndex(where: { $0.key == key }) {
+                    var promoted = queue.remove(at: i)
+                    promoted.userInitiated = true
+                    queue.insert(promoted, at: 0)
+                }
+                if waitingTasks[key] != nil {
+                    ChapterDownloadManager.shared.enqueue(
+                        album: album, chapter: chapter, position: position,
+                        priority: true, gateBypass: true)
+                }
+            }
+            return
+        }
         let job = Job(album: album, chapter: chapter, position: position,
                       userInitiated: userInitiated)
         if ChapterDownloadManager.localFileURL(
@@ -286,13 +321,14 @@ final class ChapterTranscriptManager {
             chapterIdx: chapter.index) != nil {
             enqueue(job)
         } else if userInitiated {
-            // 在线章：先下载本章。下载队列受在线流闸门约束（播放中排队，
-            // 暂停/播完继续），不与当前流并发抢连接、不断流。
+            // 在线章：先下载本章。手动文稿下载插队最前 + 低优先级并发
+            // 例外（预缓存/自动下载仍受闸门约束），播放流优先占带宽。
             ChapterDownloadManager.shared.enqueue(
-                album: album, chapter: chapter, position: position)
+                album: album, chapter: chapter, position: position,
+                priority: true, gateBypass: true)
             phases[key] = .generating(
                 progress: nil,
-                message: "正在下载本章音频…在线播放时下载会排队，暂停或播完后继续")
+                message: "正在下载本章音频（低优先级，不抢播放）…")
             waitingTasks[key]?.cancel()
             waitingTasks[key] = Task { [weak self] in
                 await self?.waitForDownload(job)
@@ -332,6 +368,7 @@ final class ChapterTranscriptManager {
         if activeJob?.key == key {
             activeTask?.cancel()
         }
+        partialSentences[key] = nil
         if case .generating = phases[key] ?? .idle {
             phases[key] = .idle
         }
@@ -341,6 +378,7 @@ final class ChapterTranscriptManager {
     func deleteTranscript(key: String) {
         cancel(key: key)
         documents[key] = nil
+        partialSentences[key] = nil
         phases[key] = nil
         store.delete(key: key)
     }
@@ -358,7 +396,15 @@ final class ChapterTranscriptManager {
         // 取消后立刻重新生成时旧任务可能还没收尾：新任务排队等它结束，
         // 不因同 key 被吞掉。正常重复请求已由 phase=.generating 挡住。
         guard !queue.contains(where: { $0.key == job.key }) else { return }
-        queue.append(job)
+        if job.userInitiated {
+            // 手动当前章插队：排在所有自动生成之前（已在转写的章不打断，
+            // 打断会浪费已识别进度；手动之间保持先来后到）。
+            let insertAt = queue.firstIndex(where: { !$0.userInitiated })
+                ?? queue.count
+            queue.insert(job, at: insertAt)
+        } else {
+            queue.append(job)
+        }
         phases[job.key] = .generating(
             progress: nil,
             message: activeJob == nil ? "正在生成文稿…" : "文稿排队生成中…")
@@ -406,7 +452,7 @@ final class ChapterTranscriptManager {
             case .pending:
                 phases[job.key] = .generating(
                     progress: nil,
-                    message: "下载排队中…在线播放时不抢流量，暂停或播完后继续")
+                    message: "下载排队中…马上开始（低优先级，不抢播放）")
             case .done:
                 break // 文件索引稍后可见，下一轮命中 localFileURL
             }
@@ -433,11 +479,21 @@ final class ChapterTranscriptManager {
             phases[key] = .generating(progress: 0, message: "正在生成文稿…")
             let result = try await TranscriptEngine.transcribe(
                 fileURL: fileURL
-            ) { [weak self] progress, message in
+            ) { [weak self] progress, message, partialPieces in
                 Task { @MainActor [weak self] in
                     guard let self, self.activeJob?.id == job.id else { return }
                     self.phases[key] = .generating(
                         progress: progress, message: message)
+                    // 边生成边显示：增量片段拼句，句数有增长才发布，
+                    // 避免播放页高频重绘。
+                    if let partialPieces, !partialPieces.isEmpty {
+                        let sentences = TranscriptLogic.buildSentences(
+                            from: partialPieces)
+                        if sentences.count
+                            > (self.partialSentences[key]?.count ?? 0) {
+                            self.partialSentences[key] = sentences
+                        }
+                    }
                 }
             }
             try Task.checkCancellation()
@@ -449,19 +505,23 @@ final class ChapterTranscriptManager {
                 durationMs: result.durationMs, sentences: result.sentences)
             try store.save(document)
             documents[key] = document
+            partialSentences[key] = nil
             if !queue.contains(where: { $0.key == key }) {
                 phases[key] = .ready
             }
         } catch is CancellationError {
+            partialSentences[key] = nil
             if !queue.contains(where: { $0.key == key }),
                case .generating = phases[key] ?? .idle {
                 phases[key] = .idle
             }
         } catch TranscriptError.needsPermission {
+            partialSentences[key] = nil
             if !queue.contains(where: { $0.key == key }) {
                 phases[key] = .needsPermission
             }
         } catch {
+            partialSentences[key] = nil
             if !queue.contains(where: { $0.key == key }) {
                 phases[key] = .failed(
                     (error as? TranscriptError)?.userMessage
@@ -513,7 +573,8 @@ enum TranscriptEngine {
         let durationMs: Int64
     }
 
-    typealias Progress = @Sendable (Double?, String) -> Void
+    /// progress, message, 已识别增量片段（边生成边显示用，可为 nil）。
+    typealias Progress = @Sendable (Double?, String, [TimedTranscriptText]?) -> Void
 
     static func transcribe(fileURL: URL,
                            progress: @escaping Progress) async throws -> Result {
@@ -538,8 +599,19 @@ enum TranscriptEngine {
                 throw CancellationError()
             } catch {
                 // Analyzer 不可用/模型失败/文件格式读不了：降级 SFSpeech，
-                // 不让文稿功能在容器/旧系统上整体不可用。
-                progress(nil, "新识别引擎不可用，改用基础识别生成文稿…")
+                // 不让文稿功能在容器/旧系统上整体不可用。降级原因写进
+                // 界面文案（诊断用）：基础识别逐段串行本身就慢，用户看到
+                // 「基础识别」即知卡在哪，不再静默降级。
+                let reason: String
+                if let transcriptError = error as? TranscriptError,
+                   case .unavailable = transcriptError {
+                    reason = "系统未提供中文识别模型或设备不支持"
+                } else {
+                    reason = String(error.localizedDescription.prefix(60))
+                }
+                progress(nil,
+                         "新识别引擎不可用（\(reason)），改用基础识别生成文稿，速度较慢…",
+                         nil)
             }
         }
         let pieces = try await transcribeWithSFSpeech(
@@ -572,7 +644,7 @@ enum TranscriptEngine {
             $0.identifier(.bcp47) == locale.identifier(.bcp47)
         }
         if !installed {
-            progress(nil, "正在下载文稿识别模型…")
+            progress(nil, "正在下载文稿识别模型…", nil)
             if let request = try await AssetInventory.assetInstallationRequest(
                 supporting: [transcriber]) {
                 try await request.downloadAndInstall()
@@ -589,7 +661,7 @@ enum TranscriptEngine {
                     ? Int64(result.range.end.seconds * 1000) : 0
                 if durationMs > 0, endMs > 0 {
                     progress(min(0.99, Double(endMs) / Double(durationMs)),
-                             "正在生成文稿…")
+                             "正在生成文稿…", box.all)
                 }
             }
         }
@@ -663,7 +735,8 @@ enum TranscriptEngine {
         for (index, range) in ranges.enumerated() {
             try Task.checkCancellation()
             progress(Double(index) / Double(max(ranges.count, 1)),
-                     "正在生成文稿…（基础识别 \(index + 1)/\(ranges.count) 段）")
+                     "正在生成文稿…（基础识别 \(index + 1)/\(ranges.count) 段）",
+                     pieces.isEmpty ? nil : pieces)
             var segmentPieces: [TimedTranscriptText]?
             for _ in 0..<2 where segmentPieces == nil {
                 do {
@@ -678,6 +751,9 @@ enum TranscriptEngine {
             }
             if let segmentPieces {
                 pieces.append(contentsOf: segmentPieces)
+                progress(Double(index + 1) / Double(max(ranges.count, 1)),
+                         "正在生成文稿…（基础识别 \(index + 1)/\(ranges.count) 段）",
+                         pieces)
             } else {
                 failedSegments += 1
             }
