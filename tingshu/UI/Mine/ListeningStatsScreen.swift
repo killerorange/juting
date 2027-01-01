@@ -145,7 +145,7 @@ struct ListeningTrendScreen: View {
             }
             Button("取消", role: .cancel) { pendingDelete = nil }
         } message: {
-            Text("「\(pendingDelete?.title ?? "")」的收听时长和已听集数将从统计中移除，删除后无法恢复。")
+            Text("「\(jutingTruncatedBookTitle(pendingDelete?.title ?? ""))」的收听时长和已听集数将从统计中移除，删除后无法恢复。")
         }
         .onAppear { refreshTick += 1 }
         .onChange(of: period) { _, _ in offset = 0; selectedBar = nil }
