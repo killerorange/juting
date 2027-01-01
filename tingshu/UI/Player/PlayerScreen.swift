@@ -80,6 +80,7 @@ struct PlayerScreen: View {
     @State private var hasOpenedTranscript = false
     @State private var recordedError: String?
     @State private var menuMessage: String?
+    @State private var followReminderRevision = 0
     @State private var routeName = "iPhone"
     @State private var routeSymbol = "iphone"
     // Coda portrait 共享封面/控制区自动隐藏状态。
@@ -796,9 +797,17 @@ struct PlayerScreen: View {
             }
 
             Button {
-                menuMessage = "追更提醒已开启：书架会在有新章时显示「更新 N 章」标签。"
+                let key = bookKey
+                let enabled = !ShelfUpdates.followReminderEnabled(key: key)
+                ShelfUpdates.setFollowReminder(enabled: enabled, key: key)
+                followReminderRevision += 1
+                menuMessage = enabled
+                    ? "追更提醒已开启：书架会在有新章时显示「更新 N 章」标签。"
+                    : "追更提醒已关闭：书架不再显示这本书的更新标签。"
             } label: {
-                Label("追更提醒", systemImage: "bell")
+                let _ = followReminderRevision
+                Label(ShelfUpdates.followReminderEnabled(key: bookKey) ? "追更提醒（已开启）" : "追更提醒（已关闭）",
+                      systemImage: ShelfUpdates.followReminderEnabled(key: bookKey) ? "bell.fill" : "bell.slash")
             }
             Button { activeSheet = .settings } label: {
                 Label("片头片尾跳过", systemImage: "forward.end.alt")
