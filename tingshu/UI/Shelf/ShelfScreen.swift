@@ -58,7 +58,7 @@ private struct ShelfLibraryContent: View {
 
     private func cell(_ book: FavoriteModel, history: HistoryModel?) -> some View {
         let key = book.toAlbum().listeningKey
-        let count = settings.integer(forKey: "new_" + key)
+        let count = ShelfUpdates.followReminderEnabled(key: key) ? settings.integer(forKey: "new_" + key) : 0
         return Button { openedBook = book.toAlbum() } label: {
             FavoriteItem(favorite: book, caption: progressCaption(book, history: history), grid: grid, newCount: count)
                 .contentShape(Rectangle())
