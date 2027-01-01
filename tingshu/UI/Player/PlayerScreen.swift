@@ -87,6 +87,9 @@ struct PlayerScreen: View {
     @State private var portraitControlsHeight: CGFloat = 320
     @State private var portraitControlsActivityGeneration = 0
     @State private var bounceScale: CGFloat = 1
+    // 卡拉OK逐字填充锚点：播放位置 1 秒一拍，帧间按倍速插值。
+    @State private var karaokeAnchorMs: Int64 = 0
+    @State private var karaokeAnchorDate = Date()
 
     private var pm: PlaybackManager? { container?.playbackManager }
     private var bookKey: String { pm?.currentAlbum?.listeningKey ?? "" }
@@ -157,6 +160,10 @@ struct PlayerScreen: View {
             for: UIApplication.didBecomeActiveNotification)) { _ in updateRoute() }
         .onChange(of: transcriptKey) { _, _ in
             autoGenerateTranscriptIfDownloaded()
+        }
+        .onChange(of: pm?.currentPositionMs) { _, newValue in
+            karaokeAnchorMs = newValue ?? 0
+            karaokeAnchorDate = Date()
         }
     }
 
@@ -798,28 +805,68 @@ struct PlayerScreen: View {
         .accessibilityIdentifier("transcript_sentence_\(line.id)")
     }
 
-    /// 卡拉OK逐字高亮：当前段按句时间戳内插已读字数，已读纯白填充、未读白 0.35，
-    /// 整段完整折行（Coda 逐字为原生绘制 alpha 渐显，橘听无逐字时间戳，
-    /// 按句内插，见文件末尾差异说明）。
+    /// 卡拉OK逐字填充（照 Coda KaraokeLyricLine：已读纯白、未读白 0.35、
+    /// 前锋字 alpha 平滑渐显）。文稿句时间戳来自 SpeechAnalyzer 词级
+    /// 时间戳拼句；句内逐字按字数+标点停顿加权内插。播放位置 1 秒一拍，
+    /// TimelineView 50ms 帧驱动、锚点+倍速插值，填充平滑移动不跳变；
+    /// 只重绘当前行文本，不牵连整列。
+    @ViewBuilder
     private func karaokeText(line: TranscriptSentence, isCurrent: Bool,
-                             pm: PlaybackManager) -> Text {
-        guard isCurrent, line.endMs > line.startMs else {
-            return Text(line.text)
+                             pm: PlaybackManager) -> some View {
+        if isCurrent, line.endMs > line.startMs {
+            TimelineView(.periodic(from: .now, by: 0.05)) { context in
+                Text(Self.karaokeAttributed(
+                    line: line,
+                    positionMs: estimatedPositionMs(pm: pm, now: context.date)))
+            }
+        } else {
+            Text(line.text)
         }
-        let progress = min(1, max(0, Double(pm.currentPositionMs - line.startMs)
+    }
+
+    private func estimatedPositionMs(pm: PlaybackManager, now: Date) -> Int64 {
+        guard pm.isPlaying else { return pm.currentPositionMs }
+        // 锚点过期（切章/拖动后首拍未到）直接用真实位置，不外推。
+        let elapsed = now.timeIntervalSince(karaokeAnchorDate)
+        guard elapsed >= 0, elapsed < 2 else { return pm.currentPositionMs }
+        let estimated = karaokeAnchorMs
+            + Int64(elapsed * Double(pm.speed) * 1000)
+        // 不跑在真实位置前面超过一拍，防填充冲过声音。
+        return min(estimated, pm.currentPositionMs + 1000)
+    }
+
+    private static func karaokeAttributed(
+        line: TranscriptSentence, positionMs: Int64) -> AttributedString {
+        let progress = min(1, max(0, Double(positionMs - line.startMs)
                                    / Double(line.endMs - line.startMs)))
         let chars = Array(line.text)
-        let readCount = Int((Double(chars.count) * progress).rounded())
+        // 标点停顿加权：句读处填充慢下来，贴近朗读节奏。
+        let weights: [Double] = chars.map { ch in
+            if "。！？；…".contains(ch) { return 2.5 }
+            if "，、：".contains(ch) { return 1.8 }
+            if ch.isWhitespace { return 0.4 }
+            return 1
+        }
+        let total = max(weights.reduce(0, +), 0.001)
         var attributed = AttributedString()
+        var consumed = 0.0
         for (idx, ch) in chars.enumerated() {
+            let charStart = consumed / total
+            consumed += weights[idx]
+            let charEnd = consumed / total
             var piece = AttributedString(String(ch))
-            // Coda 白色填充推进：已读纯白、未读白 0.35，推进前锋字半亮。
-            piece.foregroundColor = idx < readCount ? .white
-                : idx == readCount ? .white.opacity(0.65)
-                : .white.opacity(0.35)
+            if progress >= charEnd {
+                piece.foregroundColor = .white
+            } else if progress <= charStart {
+                piece.foregroundColor = .white.opacity(0.35)
+            } else {
+                // 前锋字：alpha 随填充进度 0.35→1 平滑渐显。
+                let frac = (progress - charStart) / max(charEnd - charStart, 0.001)
+                piece.foregroundColor = .white.opacity(0.35 + 0.65 * frac)
+            }
             attributed += piece
         }
-        return Text(attributed)
+        return attributed
     }
 
     private static var displayLinesCache:
