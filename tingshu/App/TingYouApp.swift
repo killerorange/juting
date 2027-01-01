@@ -12,11 +12,8 @@ struct TingYouApp: App {
         // UIKit recognizer（cancelsTouchesInView=false 不吞事件，List 行导航
         // 照常激活），替代 b43/b44 的五处局部手势挂载。
         GlobalKeyboardDismiss.installOnce()
-        // 确保 Documents 非空，文件 App「我的 iPhone」里能看到橘听文件夹
-        // （空 Documents 时系统可能不显示该 App 的文件夹）。
-        Self.ensureDocumentsPlaceholder()
-        // v2.0.10：刷新主屏/锁屏快捷入口
-        HomeShortcuts.refresh(lastAlbumTitle: nil)
+        // Documents placeholder and shortcut refresh run after the shelf mounts.
+
     }
 
     var body: some Scene {
@@ -38,7 +35,7 @@ extension TingYouApp {
     /// Documents 为空时写一份下载说明占位，让文件 App 显示橘听文件夹；
     /// 已有任何文件（下载/说明）则不打扰，用户删掉说明也不会反复生成
     /// （下载文件夹在时 Documents 非空）。
-    static func ensureDocumentsPlaceholder() {
+    nonisolated static func ensureDocumentsPlaceholder() {
         let fm = FileManager.default
         guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first,
               let contents = try? fm.contentsOfDirectory(atPath: docs.path),
