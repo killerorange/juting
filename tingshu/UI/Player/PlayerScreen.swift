@@ -1,4 +1,5 @@
 import AVFoundation
+import AVKit
 import MediaPlayer
 import SwiftUI
 import UIKit
@@ -150,7 +151,10 @@ struct PlayerScreen: View {
             autoGenerateTranscriptIfDownloaded()
         }
         .onReceive(NotificationCenter.default.publisher(
-            for: AVAudioSession.routeChangeNotification)) { _ in updateRoute() }
+            for: AVAudioSession.routeChangeNotification)
+            .receive(on: RunLoop.main)) { _ in updateRoute() }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIApplication.didBecomeActiveNotification)) { _ in updateRoute() }
         .onChange(of: transcriptKey) { _, _ in
             autoGenerateTranscriptIfDownloaded()
         }
@@ -308,8 +312,7 @@ struct PlayerScreen: View {
     }
 
     private func togglePortraitControlsFromTap() {
-        guard !portraitControlsCollapsed, !showsArtwork,
-              !playerVoiceOverEnabled else {
+        guard !portraitControlsCollapsed, !playerVoiceOverEnabled else {
             registerPortraitControlsActivity()
             return
         }
@@ -431,10 +434,12 @@ struct PlayerScreen: View {
                 + metrics.transportHeight + metrics.transportGap
                 + metrics.volumeHeight + metrics.utilityGap
                 + metrics.utilityHeight
-            let coverSize = max(0, min(width,
+            // 与标题、控制区的内沿对齐；保留 Coda 的高度预算与居中方式。
+            let coverSize = max(0, min(controlsWidth,
                 available.size.height - controlsHeight - iPadMetadataHeight - 32))
             VStack(spacing: 0) {
                 artworkLink(size: coverSize, expanded: true)
+                    .frame(width: coverSize, height: coverSize)
                     .background {
                         if measuresArtwork {
                             GeometryReader { geometry in
@@ -461,8 +466,7 @@ struct PlayerScreen: View {
     }
 
     /// Coda portraitSharedArtwork 原样：一层封面在小（72）/大之间旅行，
-    /// 暂停时大封面内缩到 0.74。点小封面收起、点大封面进书籍详情
-    /// （Coda 点封面进专辑；橘听对应书籍详情）。
+    /// 暂停时大封面内缩到 0.74。点小封面收起，点大封面切换控制区显隐。
     @ViewBuilder
     private func portraitSharedArtwork(expanded: Bool,
                                        headerLeading: CGFloat) -> some View {
@@ -529,18 +533,20 @@ struct PlayerScreen: View {
     }
 
     private func artworkLink(size: CGFloat, expanded: Bool) -> some View {
-        Button {
-            if expanded { activeSheet = .detail } else { dismiss() }
-        } label: {
-            Color.clear
-                .frame(width: size, height: size)
-                .contentShape(RoundedRectangle(cornerRadius: 12,
-                                               style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(expanded ? "书籍详情" : "收起播放页")
-        .accessibilityIdentifier(expanded ? "player_large_cover"
-                                          : "player_collapse_cover")
+        Color.clear
+            .frame(width: size, height: size)
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .onTapGesture {
+                if expanded { togglePortraitControlsFromTap() } else { dismiss() }
+            }
+            .accessibilityElement()
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel(expanded ? "切换播放控制区" : "收起播放页")
+            .accessibilityAction {
+                if expanded { togglePortraitControlsFromTap() } else { dismiss() }
+            }
+            .accessibilityIdentifier(expanded ? "player_large_cover"
+                                              : "player_collapse_cover")
     }
 
     // MARK: - Coda singleColumnTrackHeader / NowPlayingTrackInfoRow 原样
@@ -625,6 +631,10 @@ struct PlayerScreen: View {
             let manager = ChapterTranscriptManager.shared
             if let document = manager.document(album: album, chapter: chapter) {
                 lyricColumn(document: document, pm: pm)
+            } else if let partial = manager.partialDocument(
+                album: album, chapter: chapter) {
+                // 边生成边显示：已识别句子先渲染，整章完成无缝换完整文稿。
+                lyricColumn(document: partial, pm: pm)
             } else if pm.subtitles.isEnabled {
                 liveSubtitleLines(pm: pm)
             } else {
@@ -682,20 +692,37 @@ struct PlayerScreen: View {
                 }
             }
             HStack {
-                Text("本文稿由AI生成")
+                Text(document.engine == "partial"
+                     ? "本文稿由AI生成 · 生成中，已识别部分先显示"
+                     : "本文稿由AI生成")
                     .font(.caption2)
                     .foregroundStyle(.white.opacity(0.45))
                 Spacer()
-                Button("重新生成") {
-                    if let album = pm.currentAlbum, let chapter = currentChapter {
-                        ChapterTranscriptManager.shared.regenerate(
-                            album: album, chapter: chapter,
-                            position: pm.currentChapterIdx)
+                if document.engine == "partial" {
+                    Button("取消生成") {
+                        if let album = pm.currentAlbum,
+                           let chapter = currentChapter {
+                            ChapterTranscriptManager.shared.cancel(
+                                album: album, chapter: chapter)
+                        }
                     }
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.65))
+                    .accessibilityIdentifier("transcript_cancel")
                 }
-                .font(.caption2)
-                .foregroundStyle(.white.opacity(0.65))
-                .accessibilityIdentifier("transcript_regenerate")
+                if document.engine != "partial" {
+                    Button("重新生成") {
+                        if let album = pm.currentAlbum,
+                           let chapter = currentChapter {
+                            ChapterTranscriptManager.shared.regenerate(
+                                album: album, chapter: chapter,
+                                position: pm.currentChapterIdx)
+                        }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.65))
+                    .accessibilityIdentifier("transcript_regenerate")
+                }
             }
             .padding(.top, 6)
             .padding(.bottom, portraitControlsCollapsed
@@ -923,7 +950,7 @@ struct PlayerScreen: View {
                     .multilineTextAlignment(.center)
                 generateButton(album: album, chapter: chapter, pm: pm)
             case .idle, .ready:
-                Text("整章转成文稿，当前句高亮跟随，点哪句跳到哪听。在线章会先下载本章音频（播放中排队，不抢流量）。")
+                Text("整章转成文稿，当前句高亮跟随，点哪句跳到哪听。在线章会先低优先级下载本章音频，不抢播放；识别出的句子边生成边显示。")
                     .font(.subheadline)
                     .foregroundStyle(.white.opacity(0.75))
                     .multilineTextAlignment(.center)
@@ -958,6 +985,19 @@ struct PlayerScreen: View {
             ChapterTranscriptManager.shared.request(
                 album: album, chapter: chapter,
                 position: pm.currentChapterIdx, userInitiated: false)
+        }
+        // 预生成下一章文稿（仅已下载章，自动低优先排队，不额外下载；
+        // 手动生成当前章会插队到它前面）。切到下一章时文稿已就绪。
+        let nextIdx = pm.currentChapterIdx + 1
+        if pm.currentChapters.indices.contains(nextIdx) {
+            let next = pm.currentChapters[nextIdx]
+            if ChapterDownloadManager.localFileURL(
+                src: album.source, albumId: album.albumId,
+                chapterIdx: next.index) != nil {
+                ChapterTranscriptManager.shared.request(
+                    album: album, chapter: next,
+                    position: nextIdx, userInitiated: false)
+            }
         }
     }
 
@@ -1365,7 +1405,7 @@ struct PlayerScreen: View {
 
     /// Coda CurrentPlaybackDeviceButton 原样数值（图标 19 medium、宽 24、
     /// 名 13 medium、白 0.85、spacing 8、横 padding 8、min 44×44），
-    /// 路由选择用 MPVolumeView 路由钮覆盖整块。
+    /// 路由选择照 Coda AnchoredAirPlayPicker，用透明按钮覆盖整块设备标签。
     private var deviceButton: some View {
         HStack(spacing: 8) {
             Image(systemName: routeSymbol)
@@ -1380,22 +1420,48 @@ struct PlayerScreen: View {
         .padding(.horizontal, 8)
         .frame(minWidth: 44, minHeight: 44)
         .accessibilityHidden(true)
-        .overlay { RoutePickerButton() }
+        .overlay { RoutePickerButton(accessibilityName: "输出设备 \(routeName)") }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("输出设备 \(routeName)")
         .accessibilityIdentifier("player_route")
     }
 
     private func updateRoute() {
-        let output = AVAudioSession.sharedInstance().currentRoute
-            .outputs.first
-        routeName = output?.portName ?? "iPhone"
-        switch output?.portType {
-        case .airPlay: routeSymbol = "airplayaudio"
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        var seen = Set<String>()
+        let names = outputs.map { output in
+            output.portType == .builtInSpeaker || output.portType == .builtInReceiver
+                ? UIDevice.current.model : output.portName
+        }.filter { !$0.isEmpty && seen.insert($0).inserted }
+        routeName = names.isEmpty ? UIDevice.current.model : names.joined(separator: "、")
+        routeSymbol = outputs.first.map(Self.outputSymbol(for:))
+            ?? (UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone")
+    }
+
+    // Coda CurrentPlaybackDeviceButton.symbol(for:)：图标跟随实际输出设备。
+    private static func outputSymbol(for output: AVAudioSessionPortDescription) -> String {
+        let name = output.portName.lowercased().filter { !$0.isWhitespace && $0 != "-" }
+        switch output.portType {
+        case .builtInSpeaker, .builtInReceiver:
+            return UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
         case .bluetoothA2DP, .bluetoothHFP, .bluetoothLE:
-            routeSymbol = "airpods"
-        case .headphones, .headsetMic: routeSymbol = "headphones"
-        default: routeSymbol = "iphone"
+            if name.contains("airpodsmax") { return "airpodsmax" }
+            if name.contains("airpodspro") { return "airpodspro" }
+            if name.contains("airpods") { return "airpods" }
+            return "headphones"
+        case .headphones, .headsetMic:
+            return "headphones"
+        case .airPlay:
+            if name.contains("homepodmini") { return "homepodmini" }
+            if name.contains("homepod") { return "homepod" }
+            if name.contains("appletv") { return "appletv" }
+            if name.contains("macbook") { return "laptopcomputer" }
+            if name.contains("mac") { return "desktopcomputer" }
+            return "hifispeaker"
+        case .HDMI, .displayPort:
+            return "display"
+        default:
+            return "hifispeaker"
         }
     }
 
@@ -1855,18 +1921,105 @@ private struct SystemVolumeBridge: UIViewRepresentable {
     }
 }
 
-/// iPhone 输出 / AirPlay 路由钮（MPVolumeView 只显示路由钮形态）。
+/// Coda AnchoredAirPlayPicker：全标签可点、能力检测、系统选择器回退及退出清理。
 private struct RoutePickerButton: UIViewRepresentable {
-    func makeUIView(context: Context) -> MPVolumeView {
-        let view = MPVolumeView(frame: .zero)
-        view.showsVolumeSlider = false
-        view.showsRouteButton = true
-        view.tintColor = .white
-        return view
+    let accessibilityName: String
+
+    final class PickerView: UIView {
+        let button = UIButton(type: .custom)
+        let anchor = UIView()
+        let fallback = AVRoutePickerView()
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            overrideUserInterfaceStyle = .dark
+            anchor.isUserInteractionEnabled = false
+            fallback.tintColor = .clear
+            fallback.activeTintColor = .clear
+            fallback.prioritizesVideoDevices = false
+            fallback.isUserInteractionEnabled = false
+            fallback.accessibilityElementsHidden = true
+            addSubview(fallback)
+            addSubview(anchor)
+            addSubview(button)
+            button.accessibilityIdentifier = "iPadAirPlayButton"
+            button.accessibilityValue = "已收起"
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            fallback.frame = bounds
+            button.frame = bounds
+            // Point at the icon rather than the centre of the device-name label.
+            anchor.frame = CGRect(x: 0, y: 0, width: min(44, bounds.width), height: bounds.height)
+        }
     }
 
-    func updateUIView(_ uiView: MPVolumeView, context: Context) {
-        uiView.tintColor = .white
+    final class Coordinator: NSObject, AVRoutePickerViewDelegate {
+        private var controls: NSObject?
+        weak var picker: PickerView?
+
+        @objc func showPicker(_ sender: UIButton) {
+            guard controls == nil, let picker, picker.window != nil else { return }
+            guard let controlsType = NSClassFromString("MPMediaControls") as? NSObject.Type else {
+                showFallback(in: picker)
+                return
+            }
+            let controls = controlsType.init()
+            let selectors = ["setSourceView:", "setPreferredWidth:", "setDismissHandler:", "present", "dismiss"]
+            guard selectors.allSatisfy({ controls.responds(to: NSSelectorFromString($0)) }) else {
+                showFallback(in: picker)
+                return
+            }
+            picker.layoutIfNeeded()
+            controls.setValue(picker.anchor, forKey: "sourceView")
+            controls.setValue(294.0, forKey: "preferredWidth")
+            let dismiss: @convention(block) () -> Void = { [weak self] in
+                DispatchQueue.main.async {
+                    self?.controls = nil
+                    self?.picker?.button.accessibilityValue = "已收起"
+                }
+            }
+            controls.setValue(dismiss, forKey: "dismissHandler")
+            self.controls = controls
+            controls.perform(NSSelectorFromString("present"))
+            picker.button.accessibilityValue = "已展开"
+        }
+
+        private func showFallback(in picker: PickerView) {
+            picker.fallback.subviews.compactMap { $0 as? UIButton }.first?
+                .sendActions(for: .touchUpInside)
+        }
+
+        func routePickerViewWillBeginPresentingRoutes(_ routePickerView: AVRoutePickerView) {
+            picker?.button.accessibilityValue = "已展开"
+        }
+
+        func routePickerViewDidEndPresentingRoutes(_ routePickerView: AVRoutePickerView) {
+            picker?.button.accessibilityValue = "已收起"
+        }
+
+        func dismiss() {
+            controls?.perform(NSSelectorFromString("dismiss"))
+            controls = nil
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeUIView(context: Context) -> PickerView {
+        let view = PickerView()
+        context.coordinator.picker = view
+        view.fallback.delegate = context.coordinator
+        view.button.addTarget(context.coordinator, action: #selector(Coordinator.showPicker(_:)), for: .touchUpInside)
+        return view
+    }
+    func updateUIView(_ view: PickerView, context: Context) {
+        view.button.accessibilityLabel = accessibilityName
+    }
+    static func dismantleUIView(_ view: PickerView, coordinator: Coordinator) {
+        coordinator.dismiss()
     }
 }
 
