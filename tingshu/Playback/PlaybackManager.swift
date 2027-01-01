@@ -1025,7 +1025,12 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
     }
     var currentChapterTitle: String = ""
     var currentAlbumTitle: String = ""
-    var coverUrl: String? = nil
+    var coverUrl: String? = nil {
+        didSet {
+            let url = coverUrl, source = currentAlbum?.source
+            DispatchQueue.main.async { PlayerArtworkStore.shared.update(url: url, source: source) }
+        }
+    }
     /// 锁屏 / 控制中心封面：与 coverUrl 一一对应，切书即失效防串图。
     @ObservationIgnored private var nowPlayingArtwork: MPMediaItemArtwork?
     @ObservationIgnored private var artworkCoverUrl: String?
