@@ -15,6 +15,7 @@ final class CoverImageCache: @unchecked Sendable {
     let session: URLSession
     private let memory = NSCache<NSURL, UIImage>()
     private let loader = CoverLoader()
+    private var memoryWarningToken: NSObjectProtocol?
 
     /// 解码后长边上限（像素）。网格约 350px、详情页 270px，600 足够且覆盖 iPad。
     private static let maxPixelSize = 600
@@ -35,6 +36,13 @@ final class CoverImageCache: @unchecked Sendable {
         session = URLSession(configuration: config, delegate: PinningURLSessionDelegate(), delegateQueue: nil)
         memory.countLimit = 300
         memory.totalCostLimit = 64 * 1024 * 1024
+        memoryWarningToken = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil
+        ) { [weak self] _ in self?.memory.removeAllObjects() }
+    }
+
+    deinit {
+        if let memoryWarningToken { NotificationCenter.default.removeObserver(memoryWarningToken) }
     }
 
     /// 构建封面请求——防盗链图源带 Referer。
