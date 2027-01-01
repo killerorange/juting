@@ -132,12 +132,11 @@ struct ShelfScreen: View {
                             LazyVStack(spacing: 0) {
                                 ForEach(books) { book in
                                     cell(book, history: lookup[book.toAlbum().listeningKey])
-                                    Divider().padding(.leading, 78)
                                 }
                             }
                         }
                     }
-                    .padding(.horizontal).padding(.top, 8).padding(.bottom, 108)
+                    .padding(.horizontal, grid ? 16 : 8).padding(.top, 8).padding(.bottom, 108)
                     .frame(maxWidth: .infinity, minHeight: geometry.size.height, alignment: .top)
                 }
             }
@@ -295,21 +294,10 @@ private struct FavoriteItem: View {
                 Text(caption).lineLimit(1).font(.caption).foregroundStyle(.secondary)
             }
         } else {
-            HStack(spacing: 14) {
-                CoverImage(url: favorite.coverUrl, size: 64, source: favorite.src)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(favorite.title).lineLimit(2).font(.body.weight(.semibold))
-                    Text(caption).lineLimit(1).font(.subheadline).foregroundStyle(.secondary)
-                    if newCount > 0 {
-                        Text("更新 \(newCount) 章").font(.caption2.bold())
-                            .foregroundStyle(Color.accentColor)
-                            .padding(.horizontal, 6).padding(.vertical, 3)
-                            .background(Color.accentColor.opacity(0.14), in: Capsule())
-                    }
-                }
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
-            }.padding(.vertical, 8)
+            CodaBookRow(title: favorite.title, subtitle: caption,
+                        coverURL: favorite.coverUrl, source: favorite.src,
+                        trailingText: newCount > 0 ? "更新 \(newCount) 章" : nil)
+                .equatable()
         }
     }
 
