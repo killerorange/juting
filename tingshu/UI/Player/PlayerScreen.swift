@@ -47,8 +47,8 @@ private enum NowPlayingSliderStyle {
     static let thumbShadowOffset: CGFloat = 1
 }
 
-/// Coda PressableButtonStyle 的按压反馈（scale 0.9、dimming 0.7）。
-private struct PressableButtonStyle: ButtonStyle {
+/// Coda CodaPressableButtonStyle 的按压反馈（scale 0.9、dimming 0.7）。
+private struct CodaPressableButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed ? 0.9 : 1)
@@ -583,7 +583,7 @@ struct PlayerScreen: View {
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(PressableButtonStyle())
+        .buttonStyle(CodaPressableButtonStyle())
         .accessibilityLabel(isFavorite ? "移出书架" : "加入书架")
         .accessibilityIdentifier("player_star")
     }
@@ -994,7 +994,7 @@ struct PlayerScreen: View {
         .menuOrder(.fixed)
         .tint(.white)
         .preferredColorScheme(.dark)
-        .buttonStyle(PressableButtonStyle())
+        .buttonStyle(CodaPressableButtonStyle())
         .frame(width: 44, height: 44)
         .contentShape(Rectangle())
         .accessibilityLabel("更多操作")
@@ -1137,7 +1137,7 @@ struct PlayerScreen: View {
             transportLabel(icon: icon, size: size, width: width,
                            height: height, active: false)
         }
-        .buttonStyle(PressableButtonStyle())
+        .buttonStyle(CodaPressableButtonStyle())
         .accessibilityLabel(label)
         .accessibilityIdentifier(identifier)
     }
@@ -1160,7 +1160,7 @@ struct PlayerScreen: View {
             .contentShape(Rectangle())
             .foregroundStyle(.white)
         }
-        .buttonStyle(PressableButtonStyle())
+        .buttonStyle(CodaPressableButtonStyle())
         .accessibilityLabel(isLoading ? "正在加载"
                             : (isPlaying ? "暂停" : "播放"))
         .accessibilityIdentifier("player_play_pause")
@@ -1238,7 +1238,7 @@ struct PlayerScreen: View {
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(PressableButtonStyle())
+        .buttonStyle(CodaPressableButtonStyle())
         .disabled(pm == nil)
         .accessibilityLabel("睡眠定时")
         .accessibilityIdentifier("player_sleep_timer")
@@ -1261,7 +1261,7 @@ struct PlayerScreen: View {
             transportLabel(icon: mode.symbolName, size: size, width: width,
                            height: height, active: mode != .sequence)
         }
-        .buttonStyle(PressableButtonStyle())
+        .buttonStyle(CodaPressableButtonStyle())
         .disabled(pm == nil)
         .accessibilityLabel("连播模式 \(mode.displayName)")
         .accessibilityIdentifier("player_play_mode")
@@ -1328,7 +1328,7 @@ struct PlayerScreen: View {
                 }
                 .contentShape(Rectangle())
         }
-        .buttonStyle(PressableButtonStyle())
+        .buttonStyle(CodaPressableButtonStyle())
         .animation(reducePlayerMotion ? nil : .easeInOut(duration: 0.2),
                    value: selected)
         .accessibilityLabel(label)
