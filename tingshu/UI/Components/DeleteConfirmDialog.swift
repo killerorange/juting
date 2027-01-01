@@ -1,8 +1,8 @@
 import SwiftUI
 
-/// 删除确认弹窗（照橘读「删除这本书？」）：居中白色大圆角卡片，
-/// 左对齐粗标题 + 灰色副文，底部左右双胶囊按钮（取消黑字 / 删除红字，
-/// 均浅灰底），背景变暗，点背景或取消关闭。
+/// 删除确认弹窗（照橘读「删除这本书？」）：居中半透明液态玻璃大圆角卡片，
+/// 左对齐粗标题 + 灰色副文，底部左右双玻璃胶囊按钮（取消黑字 / 删除红字），
+/// 背景变暗透出模糊，点背景或取消关闭。
 struct JutingDeleteConfirmModifier: ViewModifier {
     @Binding var isPresented: Bool
     let title: String
@@ -73,8 +73,9 @@ struct JutingDeleteConfirmModifier: ViewModifier {
         }
         .padding(22)
         .frame(maxWidth: 400)
-        .background(Color(uiColor: .systemBackground),
-                    in: RoundedRectangle(cornerRadius: 32, style: .continuous))
+        // 半透明液态玻璃：iOS 26 glassEffect、旧版 ultraThinMaterial，
+        // 透出背景模糊；背景已变暗 0.35，标题/副文对比度足够。
+        .glassCard(cornerRadius: 32)
         .shadow(color: Color.black.opacity(0.18), radius: 24, y: 8)
         .padding(.horizontal, 28)
         .accessibilityAddTraits(.isModal)
@@ -88,7 +89,7 @@ struct JutingDeleteConfirmModifier: ViewModifier {
                 .foregroundStyle(color)
                 .frame(maxWidth: .infinity)
                 .frame(height: 52)
-                .background(Color(uiColor: .systemGray5), in: Capsule())
+                .glassCapsule(interactive: true)
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
