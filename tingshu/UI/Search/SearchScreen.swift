@@ -21,7 +21,8 @@ struct SearchScreen: View {
     private let historyStore = SearchHistoryStore()
 
     var body: some View {
-        List {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
             if let errorMessage = errorMessage {
                 Text(errorMessage)
                     .foregroundStyle(.secondary)
@@ -53,9 +54,11 @@ struct SearchScreen: View {
                 } label: {
                     AlbumRow(album: album).equatable()
                 }
+                .buttonStyle(.plain)
             }
         }
-        .listStyle(.plain)
+            .padding(.horizontal, 8)
+        }
         // build 40：tap 收焦改 simultaneousGesture——build 39 真机证伪「List 挂
         // onTapGesture 不吞行点击」：挂 List 的 tap 会抢占行内 NavigationLink 激活
         //（点书=键盘收起+无导航）。simultaneous 与行导航并行识别、互不抢占。
