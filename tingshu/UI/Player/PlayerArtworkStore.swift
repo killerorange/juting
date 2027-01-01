@@ -19,8 +19,8 @@ final class PlayerArtworkStore: ObservableObject {
             .appendingPathComponent("PlayerArtwork", isDirectory: true)
     }
 
-    /// Called while constructing AppContainer, before the first SwiftUI frame.
-    /// Only the matching last-player snapshot is read synchronously; no network.
+    /// Restore the matching player snapshot after the shelf mounts. URLCache
+    /// fallback and larger artwork decoding use the asynchronous loading path.
     func restore(url: String?, source: String?) {
         guard let url else { return }
         let identity = Self.identity(url: url, source: source)
@@ -29,7 +29,7 @@ final class PlayerArtworkStore: ObservableObject {
             backdrop = UIImage(contentsOfFile: directory.appendingPathComponent("backdrop.jpg").path)
         }
         if artwork == nil, let parsed = URL(string: url) {
-            artwork = CoverImageCache.shared.cachedIncludingDisk(for: parsed, source: source)
+            artwork = CoverImageCache.shared.cachedPreview(for: parsed, source: source, pixelSize: 1024)
         }
         update(url: url, source: source)
     }
@@ -48,7 +48,8 @@ final class PlayerArtworkStore: ObservableObject {
         let targetSide = max(UIScreen.main.bounds.width, UIScreen.main.bounds.height)
         let directory = directory
         loadTask = Task { [weak self] in
-            guard let image = await CoverImageCache.shared.image(for: imageURL, source: source),
+            guard let image = await CoverImageCache.shared.image(for: imageURL, source: source,
+                    pixelSize: 1024, priority: .playback),
                   !Task.isCancelled, let self, self.request == identity else { return }
             self.artwork = image
             let result = await Task.detached(priority: .utility) {
