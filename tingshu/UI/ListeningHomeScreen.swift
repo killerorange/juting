@@ -8,6 +8,7 @@ struct ListeningHomeScreen: View {
     let onOpenPlayer: () -> Void
     @State private var segment = 0
     @State private var hasOpenedDiscover = false
+    @Environment(\.coverPrefetchEnabled) private var coverPrefetchEnabled
 
     var body: some View {
         NavigationStack {
@@ -18,6 +19,7 @@ struct ListeningHomeScreen: View {
                     .padding(.bottom, 8)
                 ZStack {
                     ShelfScreen(embedded: true)
+                        .environment(\.coverPrefetchEnabled, coverPrefetchEnabled && segment == 0)
                         .opacity(segment == 0 ? 1 : 0)
                         .allowsHitTesting(segment == 0)
                         .accessibilityHidden(segment != 0)
@@ -26,6 +28,7 @@ struct ListeningHomeScreen: View {
                         mode: .discover, embedded: true,
                         onOpenAlbum: { _ in },
                         onOpenPlayer: onOpenPlayer)
+                        .environment(\.coverPrefetchEnabled, coverPrefetchEnabled && segment == 1)
                         .opacity(segment == 1 ? 1 : 0)
                         .allowsHitTesting(segment == 1)
                         .accessibilityHidden(segment != 1)
