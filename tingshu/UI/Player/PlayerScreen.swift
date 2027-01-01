@@ -733,9 +733,13 @@ struct PlayerScreen: View {
         .accessibilityIdentifier("transcript_card")
     }
 
-    /// Coda lyricsViewportMask 原样（overlay=控制区高度，收起时为 0）。
+    /// Coda lyricsViewportMask 公式。Coda 歌词视口是全高、控制区浮在
+    /// 上面，故 mask 扣 bottomOverlayHeight；橘听文稿区已用页脚
+    /// padding 预留控制区高度，视口本身就在控制区上方，再扣一次会把
+    /// 当前行以下整片遮没（真机实测只剩顶部一句）。故 overlay=0，
+    /// 只保留上下渐隐。
     private func lyricsViewportMask(height: CGFloat) -> some View {
-        let overlay = portraitControlsCollapsed ? 0 : portraitControlsHeight
+        let overlay: CGFloat = 0
         let bottom = min(1, max(0.12, (height - overlay) / max(height, 1)))
         return LinearGradient(stops: [
             .init(color: .clear, location: 0),
