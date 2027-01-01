@@ -25,13 +25,17 @@ struct CoverImage: View {
     var source: String? = nil
 
     private let tint: Binding<Color>?
+    private let cornerRadius: CGFloat
+    private let showsPlaceholderBackground: Bool
     @State private var image: UIImage?
 
-    init(url: String?, size: CGFloat? = nil, source: String? = nil, tint: Binding<Color>? = nil) {
+    init(url: String?, size: CGFloat? = nil, source: String? = nil, tint: Binding<Color>? = nil, cornerRadius: CGFloat = 8, showsPlaceholderBackground: Bool = true) {
         self.tint = tint
         self.url = url
         self.size = size
         self.source = source
+        self.cornerRadius = cornerRadius
+        self.showsPlaceholderBackground = showsPlaceholderBackground
     }
 
     private var memoryHit: UIImage? {
@@ -86,7 +90,7 @@ struct CoverImage: View {
             }
         }
         .frame(width: size, height: size)
-        .background(Color(.systemGray5))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .background(showsPlaceholderBackground ? Color(.systemGray5) : .clear)
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
 }
