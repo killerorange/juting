@@ -917,37 +917,13 @@ private struct DiscoverResultLabel: View {
     }
 
     var body: some View {
-        HStack(spacing: 12) {
-            CoverImage(url: book.coverUrl, size: 70, source: book.source)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(book.title).font(.body.weight(.semibold)).lineLimit(2)
-                if let narrator {
-                    Text(narrator).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                }
-                Text(details).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            if versions > 1 {
-                badge("\(versions) 个版本", color: .accentColor)
-            } else if favorite || listened {
-                VStack(spacing: 4) {
-                    if favorite { badge("已收藏", color: .secondary) }
-                    if listened { badge("听过", color: .secondary) }
-                }
-            }
-        }
-        .padding(.vertical, 3)
-        .contentShape(Rectangle())
-    }
-
-    private func badge(_ text: String, color: Color) -> some View {
-        Text(text)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(color)
-            .padding(.horizontal, 7).padding(.vertical, 3)
-            .background(color.opacity(0.1), in: RoundedRectangle(cornerRadius: 7))
-            .lineLimit(2)
-            .layoutPriority(1)
+        CodaBookRow(title: book.title,
+                    subtitle: [narrator, details].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
+                    coverURL: book.coverUrl, source: book.source,
+                    trailingText: versions > 1 ? "\(versions) 个版本" :
+                        [favorite ? "已收藏" : nil, listened ? "听过" : nil]
+                            .compactMap { $0 }.joined(separator: " · "))
+            .equatable()
     }
 }
 
@@ -972,25 +948,12 @@ private struct DiscoverResultLabel: View {
 struct AlbumRow: View, Equatable {
     let album: Album
     var body: some View {
-        HStack(spacing: 12) {
-            CoverImage(url: album.coverUrl, size: 70, source: album.source)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(album.title).lineLimit(2).font(.subheadline)
-                if let author = album.author {
-                    Text(author).lineLimit(1).font(.caption).foregroundStyle(.secondary)
-                }
-                Text([SourceRegistry.displayName(src: album.source), album.teller ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
-                    .lineLimit(1).font(.caption).foregroundStyle(.secondary)
-                if let count = album.chapterCount {
-                    Text("\(count)集").font(.caption2).foregroundStyle(.secondary)
-                }
-                // v2.5.5：悦听热度榜显示站点浏览量。
-                if album.source == SourceRegistry.YTYSXS, let views = album.playCount, views > 0 {
-                    Text("\(views)次浏览").font(.caption2).foregroundStyle(.secondary)
-                }
-            }
-            Spacer()
-        }
-        .padding(.vertical, 4)
+        CodaBookRow(title: album.title,
+                    subtitle: [album.author, album.teller, SourceRegistry.displayName(src: album.source)]
+                        .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
+                    coverURL: album.coverUrl, source: album.source,
+                    trailingText: album.chapterCount.map { "\($0)集" })
+            .equatable()
+            .accessibilityValue(album.playCount.map { "\($0)次浏览" } ?? "")
     }
 }
