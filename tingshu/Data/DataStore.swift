@@ -56,7 +56,7 @@ final class ThemeStore {
             // 等原生 Menu 收起动画结束，再翻色，避免与菜单/玻璃底栏同帧重算。
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled, let self, self.themeMode == clamped else { return }
-            withAnimation(.easeInOut(duration: 0.3)) {
+            withAnimation(CodaPageMotion.smooth) {
                 self.appliedThemeMode = clamped
             }
             self.pendingApplyTask = nil
@@ -367,9 +367,17 @@ final class ListeningTimeStore {
         var deducted: Int64 = 0
         for (i, k) in targets.enumerated() {
             let value = dict[k] ?? 0
+            // Lifetime statistics can overflow the intermediate product long
+            // before their individual millisecond counters exceed Int64.
+            let product = cutTotal.multipliedReportingOverflow(by: value)
+            let proportional: Int64
+            if product.overflow {
+                let fraction = Double(cutTotal) * (Double(value) / Double(total))
+                proportional = fraction >= Double(cutTotal) ? cutTotal : Int64(fraction)
+            } else { proportional = product.partialValue / total }
             let cut = i == targets.count - 1
                 ? min(value, cutTotal - deducted)
-                : min(value, cutTotal * value / total)
+                : min(value, min(cutTotal - deducted, proportional))
             dict[k] = value - cut
             deducted += cut
         }
