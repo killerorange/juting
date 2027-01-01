@@ -67,6 +67,13 @@ final class ChapterDownloadManager {
     /// 在线播放闸门：当前章走网络流时暂停整章下载队列，避免与 AVPlayer
     /// 并发抢连接导致 -999；本地章/暂停/播完后由 PlaybackManager 打开。
     private var playbackGateClosed = false
+    /// 手动文稿下载例外槽：用户点「生成文稿」的本章下载可低优先级与
+    /// 在线流并发（单独一个槽，不占正常队列）；预缓存/自动下载/普通
+    /// 下载仍受闸门约束，v1.0.8 防 -999 口径不变。
+    private var gateBypassIds: Set<String> = []
+    private var bypassTask: URLSessionDownloadTask?
+    private var bypassId: String?
+    private var bypassToken: UUID?
     private var delegate: DownloadDelegate?
     @ObservationIgnored private lazy var session: URLSession = {
         let config = URLSessionConfiguration.default
@@ -94,9 +101,10 @@ final class ChapterDownloadManager {
         }
         playbackGateClosed = closed
         if closed {
-            if let activeTask {
+            if let activeTask, let activeId, !gateBypassIds.contains(activeId) {
                 activeTask.suspend()
-            } else if let activeId,
+            } else if activeTask == nil, let activeId,
+                      !gateBypassIds.contains(activeId),
                       let i = records.firstIndex(where: { $0.id == activeId }),
                       records[i].state == .downloading {
                 // 尚在解析直链、下载任务未创建：退回排队，旧解析结果回来后
@@ -108,11 +116,8 @@ final class ChapterDownloadManager {
                 saveRecords()
             }
         } else {
-            if let activeTask {
-                activeTask.resume()
-            } else {
-                processNext()
-            }
+            activeTask?.resume()
+            processNext()
         }
     }
 
@@ -138,10 +143,19 @@ final class ChapterDownloadManager {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
-    func enqueue(album: Album, chapter: Chapter, position: Int) {
+    /// priority：插队到待下载最前（手动文稿生成）。gateBypass：手动文稿
+    /// 下载低优先级并发例外（见 gateBypassIds 说明），其余调用不传。
+    func enqueue(album: Album, chapter: Chapter, position: Int,
+                 priority: Bool = false, gateBypass: Bool = false) {
         let id = Self.key(src: album.source, albumId: album.albumId, chapterIdx: chapter.index)
+        if gateBypass { gateBypassIds.insert(id) }
         if let i = records.firstIndex(where: { $0.id == id }) {
-            guard records[i].state == .failed else { return }
+            guard records[i].state == .failed else {
+                if priority { moveToPendingFront(id: id) }
+                saveRecords()
+                processNext()
+                return
+            }
             records[i].state = .pending
             records[i].progress = 0
             records[i].errorMessage = nil
@@ -163,8 +177,20 @@ final class ChapterDownloadManager {
                 records[i].errorMessage = "创建下载文件夹失败，请重试"
             }
         }
+        if priority { moveToPendingFront(id: id) }
         saveRecords()
         processNext()
+    }
+
+    /// 把待下载记录移到待下载队列最前（已在下载/已完成不动）。
+    private func moveToPendingFront(id: String) {
+        guard let i = records.firstIndex(where: { $0.id == id }),
+              records[i].state == .pending,
+              let firstPending = records.firstIndex(
+                where: { $0.state == .pending }),
+              i > firstPending else { return }
+        let record = records.remove(at: i)
+        records.insert(record, at: firstPending)
     }
 
     func enqueueBatch(album: Album, chapters: [(chapter: Chapter, position: Int)]) {
@@ -190,6 +216,13 @@ final class ChapterDownloadManager {
             activeId = nil
             activeToken = nil
         }
+        if bypassId == id {
+            bypassTask?.cancel()
+            bypassTask = nil
+            bypassId = nil
+            bypassToken = nil
+        }
+        gateBypassIds.remove(id)
         delegate?.invalidate(id: id) // 旧回调迟到也不得再落盘/误伤重下记录
         guard let i = records.firstIndex(where: { $0.id == id }) else { return }
         if let rel = records[i].relativePath,
@@ -234,6 +267,13 @@ final class ChapterDownloadManager {
             self.activeId = nil
             activeToken = nil
         }
+        if let bypassId, ids.contains(bypassId) {
+            bypassTask?.cancel()
+            bypassTask = nil
+            self.bypassId = nil
+            bypassToken = nil
+        }
+        gateBypassIds.subtract(ids)
         for id in ids { delegate?.invalidate(id: id) }
         var folders: Set<URL> = []
         var failedIds: Set<String> = []
@@ -268,15 +308,35 @@ final class ChapterDownloadManager {
     // MARK: - 队列
 
     private func processNext() {
-        guard !playbackGateClosed, activeTask == nil, activeId == nil, repository != nil,
-              let i = records.firstIndex(where: { $0.state == .pending }) else { return }
+        guard repository != nil else { return }
+        // 正常槽：闸门开时按队列顺序逐章下载（口径不变）。
+        if !playbackGateClosed, activeTask == nil, activeId == nil,
+           let i = records.firstIndex(where: { $0.state == .pending }) {
+            startDownload(at: i, isBypass: false)
+        }
+        // 例外槽：手动文稿下载低优先级并发，闸门关/正常槽被占也能跑，
+        // 一次只跑一章，不与预缓存/自动下载叠加。
+        if bypassTask == nil, bypassId == nil,
+           let i = records.firstIndex(where: {
+               $0.state == .pending && gateBypassIds.contains($0.id)
+           }) {
+            startDownload(at: i, isBypass: true)
+        }
+    }
+
+    private func startDownload(at i: Int, isBypass: Bool) {
         records[i].state = .downloading
         records[i].progress = 0
         saveRecords()
         let record = records[i]
-        activeId = record.id
         let token = UUID()
-        activeToken = token
+        if isBypass {
+            bypassId = record.id
+            bypassToken = token
+        } else {
+            activeId = record.id
+            activeToken = token
+        }
         Task { @MainActor in
             do {
                 guard let repository else { throw URLError(.unknown) }
@@ -284,9 +344,31 @@ final class ChapterDownloadManager {
                     src: record.album.source, albumId: record.album.albumId,
                     chapterIdx: record.chapterIndex, detailPath: record.album.detailPath)
                 guard let url = URL(string: urlString) else { throw URLError(.badURL) }
-                guard !playbackGateClosed, activeId == record.id, activeToken == token else { return } // 已被删除/重下/在线播放闸门关闭
+                let slotMatches = isBypass
+                    ? (bypassId == record.id && bypassToken == token)
+                    : (activeId == record.id && activeToken == token)
+                guard slotMatches,
+                      isBypass || !playbackGateClosed else {
+                    // 已被删除/重下/在线播放闸门关闭：退回排队等闸门开。
+                    if slotMatches, !isBypass,
+                       let j = records.firstIndex(where: { $0.id == record.id }),
+                       records[j].state == .downloading {
+                        records[j].state = .pending
+                        records[j].progress = 0
+                        activeId = nil
+                        activeToken = nil
+                        saveRecords()
+                    }
+                    return
+                }
                 let task = session.downloadTask(with: url)
-                activeTask = task
+                if isBypass {
+                    // 低优先级：播放流优先占带宽，文稿下载慢慢下不抢流。
+                    task.priority = URLSessionTask.lowPriority
+                    bypassTask = task
+                } else {
+                    activeTask = task
+                }
                 // 注册时传记录快照：完成回调在 URLSession 线程同步算目标路径并落盘，
                 // 不再 semaphore 等 MainActor（主线程忙时可能长时间阻塞回调线程）。
                 delegate?.register(taskIdentifier: task.taskIdentifier, id: record.id,
@@ -301,7 +383,8 @@ final class ChapterDownloadManager {
     }
 
     fileprivate func updateProgress(id: String, token: UUID, fraction: Double) {
-        guard activeId == id, activeToken == token,
+        guard (activeId == id && activeToken == token)
+                || (bypassId == id && bypassToken == token),
               let i = records.firstIndex(where: { $0.id == id }) else { return }
         // 节流：didWriteData 回调很密，records 每次变更都会牵连详情页章节表与
         // 下载整页重绘；进度变化不足 2% 不写（完成态由 finish 置 1）。
@@ -312,7 +395,7 @@ final class ChapterDownloadManager {
     fileprivate func finish(id: String, token: UUID, fileURL: URL? = nil,
                             errorMessage: String? = nil) {
         // 旧 attempt 的迟到回调（删后立刻重下同章）不得误伤新记录
-        guard activeToken == token else {
+        guard activeToken == token || bypassToken == token else {
             // 回调线程已落盘但记录已被删/重下：清掉孤儿文件，
             // 除非新记录已完成且正用同一路径。
             if let fileURL, let rel = Self.relativePath(of: fileURL),
@@ -322,11 +405,17 @@ final class ChapterDownloadManager {
             }
             return
         }
-        if activeId == id {
+        if activeId == id, activeToken == token {
             activeTask = nil
             activeId = nil
             activeToken = nil
         }
+        if bypassId == id, bypassToken == token {
+            bypassTask = nil
+            bypassId = nil
+            bypassToken = nil
+        }
+        gateBypassIds.remove(id)
         guard let i = records.firstIndex(where: { $0.id == id }) else {
             processNext()
             return
