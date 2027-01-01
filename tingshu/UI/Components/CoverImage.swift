@@ -28,6 +28,8 @@ struct CoverImage: View {
     private let cornerRadius: CGFloat
     private let showsPlaceholderBackground: Bool
     @State private var image: UIImage?
+    @State private var loadedURL: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(url: String?, size: CGFloat? = nil, source: String? = nil, tint: Binding<Color>? = nil, cornerRadius: CGFloat = 8, showsPlaceholderBackground: Bool = true) {
         self.tint = tint
@@ -46,10 +48,11 @@ struct CoverImage: View {
     var body: some View {
         Group {
             // 内存命中优先（首帧即显示）；否则沿用上一张，列表刷新时不闪回占位图。
-            if let shown = memoryHit ?? image {
+            if let shown = memoryHit ?? (loadedURL == url ? image : nil) {
                 Image(uiImage: shown)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
+                    .transition(.opacity)
             } else {
                 Image(systemName: "book.closed")
                     .resizable()
@@ -62,8 +65,16 @@ struct CoverImage: View {
             tint?.wrappedValue = .accentColor
             guard let url, let u = URL(string: url) else {
                 image = nil
+                loadedURL = nil
                 return
             }
+            // Coda CachedImageState ties pixels to their URL: recycled rows
+            // must never display the previous book while the next one loads.
+            if let hit = CoverImageCache.shared.cached(for: u) {
+                loadedURL = url
+                image = hit
+            }
+            if loadedURL != url { image = nil; loadedURL = url }
             // 失败后只要还在屏幕上，4 秒和 12 秒后各再试一轮。
             var loaded: UIImage?
             for delay: UInt64 in [0, 4, 12] {
@@ -73,7 +84,12 @@ struct CoverImage: View {
                 }
                 loaded = await CoverImageCache.shared.image(for: u, source: source)
                 guard !Task.isCancelled else { return }
-                image = loaded
+                if let loaded {
+                    withAnimation(reduceMotion ? nil : CodaPageMotion.artwork) {
+                        loadedURL = url
+                        image = loaded
+                    }
+                }
                 if loaded != nil { break }
             }
             if let tint, let cg = loaded?.cgImage {
