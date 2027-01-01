@@ -92,7 +92,9 @@ struct DownloadsScreen: View {
                 get: { bookToDelete != nil },
                 set: { if !$0 { bookToDelete = nil } }),
             title: "删除全部下载？",
-            message: "《\(jutingTruncatedBookTitle(bookToDelete?.album.title ?? ""))》共 \(bookToDelete?.records.count ?? 0) 章的下载文件会一并删除，删除后无法恢复。正在下载的章节会取消下载。"
+            message: "",
+            showsMessage: false,
+            translucent: true
         ) {
             if let group = bookToDelete {
                 manager.delete(ids: Set(group.records.map(\.id)))
