@@ -12,6 +12,7 @@ struct HotScreen: View {
     @State private var viewModel = DiscoverViewModel()
     @State private var selectedRank: RecommendationService.RankTab = .hot
     @State private var didLoad = false
+    @AppStorage("discover_grid") private var browseGrid = true
 
     /// 当前榜单展示数据：完本榜走本地过滤，其余直接用服务端排序结果。
     private var displayedAlbums: [Album] {
@@ -46,34 +47,38 @@ struct HotScreen: View {
         }
     }
 
-    @ViewBuilder
     private var content: some View {
-        if let error = viewModel.loadError, displayedAlbums.isEmpty {
-            VStack(spacing: 12) {
-                Spacer()
-                Text(error).foregroundStyle(.secondary)
-                Button("重试") { Task { await load() } }
-                Spacer()
-            }
-        } else if displayedAlbums.isEmpty && !didLoad {
-            ProgressView()
-        } else if displayedAlbums.isEmpty {
-            ContentUnavailableView(
-                "暂无榜单",
-                systemImage: "flame",
-                description: Text("稍后再试或更换网络")
-            )
-        } else {
-            ScrollView {
-                BookGrid {
-                    ForEach(Array(displayedAlbums.enumerated()), id: \.element.id) { idx, album in
-                        NavigationLink { AlbumScreen(album: album) } label: {
-                            BookTile(book: album, rank: idx + 1)
+        ScrollView {
+            VStack(spacing: 0) {
+                if let error = viewModel.loadError, displayedAlbums.isEmpty {
+                    VStack(spacing: 12) {
+                        Text(error).foregroundStyle(.secondary)
+                        Button("重试") { Task { await load() } }
+                    }.padding(20)
+                } else if displayedAlbums.isEmpty && !didLoad {
+                    ProgressView().frame(maxWidth: .infinity, minHeight: 64)
+                } else if displayedAlbums.isEmpty {
+                    ContentUnavailableView("暂无榜单", systemImage: "flame",
+                        description: Text("稍后再试或更换网络"))
+                } else {
+                    DiscoverBookCollection(albums: displayedAlbums, grid: browseGrid, showsRanks: true) {
+                        Task { await viewModel.loadMore() }
+                    }
+                    HStack(spacing: 8) {
+                        if viewModel.loadMoreFailed {
+                            Button("重试加载更多") { Task { await viewModel.loadMore() } }
+                        } else if viewModel.isLoadingMore {
+                            ProgressView()
                         }
                     }
-                }.padding(.horizontal).padding(.bottom, 84)
-            }.refreshable { await load() }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                }
+            }
+            .padding(.bottom, 96)
+            .modifier(CodaContentCrossfade(value: displayedAlbums.isEmpty && !didLoad))
         }
+        .id(selectedRank)
+        .refreshable { await load() }
     }
 
     private func load() async {
