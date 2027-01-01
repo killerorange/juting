@@ -36,6 +36,8 @@ struct DiscoverScreen: View {
     @Query private var favorites: [FavoriteModel]
     @Query private var listened: [HistoryModel]
     @State private var searchRevision = UUID()
+    @State private var searchTask: Task<Void, Never>?
+    @State private var debounceTask: Task<Void, Never>?
     @State private var submitted = ""
     @State private var lastOpenedGroup: String?
     @State private var lastOpenedEdition: String?
@@ -50,7 +52,7 @@ struct DiscoverScreen: View {
         Task { @MainActor in
             let outcome = await searcher.search(keyword: text, limitingTo: Set(targets),
                                                 timeout: Self.searchTimeout)
-            guard revision == searchRevision else { return }
+            guard !Task.isCancelled, revision == searchRevision else { return }
             appendSearchResults(outcome.albums)
             searchHasMore = searchHasMore || outcome.hasMore
             failedSources = outcome.failedSourceNames
@@ -164,11 +166,21 @@ struct DiscoverScreen: View {
             // 原生清除钮（或删空关键词）→ 清结果回历史/大家都在听，
             // 与旧自绘搜索框的 × 行为一致。
             .onChange(of: keyword) { _, newValue in
-                if newValue.trimmingCharacters(in: .whitespaces).isEmpty,
-                   !submitted.isEmpty {
-                    resetSearch()
+                debounceTask?.cancel()
+                let text = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard mode == .search else { return }
+                if text.isEmpty { resetSearch(); return }
+                guard text != submitted else { return }
+                searchRevision = UUID()
+                searchTask?.cancel()
+                isSearching = false
+                debounceTask = Task { @MainActor in
+                    do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+                    guard !Task.isCancelled else { return }
+                    performSearch(dismissKeyboard: false)
                 }
             }
+            .onDisappear { debounceTask?.cancel() }
             .navigationDestination(for: EditionGroup.self) { group in
                 Group {
                     if group.books.count > 1 {
@@ -203,6 +215,8 @@ struct DiscoverScreen: View {
 
     /// 清掉关键词与结果；不改变是否处于搜索态。
     private func resetSearch() {
+        debounceTask?.cancel()
+        searchTask?.cancel()
         searchRevision = UUID()
         keyword = ""
         submitted = ""
@@ -509,7 +523,7 @@ struct DiscoverScreen: View {
                 enabledStore: container.sourceEnabledStore)
             let outcome = await searcher.search(keyword: kw, page: nextPage,
                                                 timeout: Self.searchTimeout)
-            guard revision == searchRevision else { return }
+            guard !Task.isCancelled, revision == searchRevision else { return }
             isLoadingMoreSearch = false
             appendSearchResults(outcome.albums)
             // 任一源失败都不推进页码：重试同一页，去重保证不重复上屏。
@@ -721,7 +735,9 @@ struct DiscoverScreen: View {
     /// 全局收焦走 GlobalKeyboardDismiss（window 级 endEditing）。
 
     /// build 22 · 对齐安卓：聚合搜索读 SourceEnabledStore 启用集（与搜索页同一套 AggregateSearcher）。
-    private func performSearch() {
+    private func performSearch(dismissKeyboard: Bool = true) {
+        debounceTask?.cancel()
+        searchTask?.cancel()
         let kw = keyword.trimmingCharacters(in: .whitespaces)
         guard !kw.isEmpty else { return }
         guard let container = appContainer else { return }
@@ -731,7 +747,7 @@ struct DiscoverScreen: View {
         lastOpenedEdition = nil
         openedOrder = [:]
         keyword = kw
-        searchFieldFocused = false
+        if dismissKeyboard { searchFieldFocused = false }
         isSearching = true
         searchError = nil
         failedSources = []
@@ -747,8 +763,8 @@ struct DiscoverScreen: View {
         searchRevision = revision
         // build 27（闪退修复）：Task 闭包内直接改 @State 属非主线程改状态（未定义行为，
         // 录屏中验证流程触发崩溃疑似此因）——显式 @MainActor 隔离整块搜索状态更新。
-        Task { @MainActor in
-            guard revision == searchRevision else { return }
+        searchTask = Task { @MainActor in
+            guard !Task.isCancelled, revision == searchRevision else { return }
             let searcher = AggregateSearcher(
                 searcher: container.sourceRouter,
                 enabledStore: container.sourceEnabledStore)
@@ -761,12 +777,12 @@ struct DiscoverScreen: View {
             }
             // build 51 · P1-1（质检必修）：增量回填——先到的源先上屏
             let outcome = await searcher.search(keyword: kw, timeout: Self.searchTimeout) { partial in
-                guard revision == searchRevision else { return }
+                guard !Task.isCancelled, revision == searchRevision else { return }
                 searchResults = partial.albums
                 searchHasMore = partial.hasMore
                 failedSources = partial.failedSourceNames
             }
-            guard revision == searchRevision else { return }
+            guard !Task.isCancelled, revision == searchRevision else { return }
             searchResults = outcome.albums
             searchHasMore = outcome.hasMore
             failedSources = outcome.failedSourceNames
