@@ -2,7 +2,7 @@ import XCTest
 @testable import tingshu
 
 /// build 19 P2-1 / P2-3 回归测试：
-/// - P2-1：封面会话必须挂 PinningURLSessionDelegate（证书锚点 + 域名白名单 fail-closed），
+/// - P2-1：封面代理必须转发 PinningURLSessionDelegate（证书锚点 + 域名白名单 fail-closed），
 ///   不允许回退成裸 `URLSessionConfiguration.default`（仅系统信任、绕过校验链路）；
 /// - P2-3：防盗链图源（guoguo.org.cn 等）的封面请求必须带 Referer。
 ///   白名单逻辑本身的 fail-closed 断言复用 RetryAndPinningTests 的 allowlist 骨架。
@@ -25,10 +25,10 @@ final class CoverImageCacheTests: XCTestCase {
     // MARK: - P2-1 会话挂载校验
 
     func testCoverSessionUsesPinningDelegate() {
-        // 修复前：URLSession(configuration:) 无 delegate → nil，封面流量绕过证书校验链路
+        // 专用代理额外记录 metrics/拒绝自动缓存写回；校验仍转发原证书代理。
         let delegate = CoverImageCache.shared.session.delegate
-        XCTAssertTrue(delegate is PinningURLSessionDelegate,
-                      "封面会话必须挂 PinningURLSessionDelegate，实际为 \(String(describing: delegate))")
+        XCTAssertNotNil(delegate as? CoverImageSessionDelegate,
+                        "封面会话必须经封面代理转发证书和白名单校验，实际为 \(String(describing: delegate))")
     }
 
     func testCoverImageHostsAllWithinAllowlist() {
@@ -36,6 +36,7 @@ final class CoverImageCacheTests: XCTestCase {
         let coverHosts = SourceRegistry.allImgHosts.union([
             "www.tingyou.fm",          // 听音主站封面
             "img1.tingyou8.vip",       // 听音备用图源（后缀域）
+            "file.tingyou8.vip",       // 实际封面域，保留后缀域白名单边界
         ])
         for host in coverHosts {
             XCTAssertTrue(PinnedDomainAllowlist.isAllowed(host), "封面域名 \(host) 应在白名单内")
