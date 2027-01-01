@@ -38,24 +38,74 @@ enum TranscriptRecognitionContext {
 
 /// Bound partial-result work before dispatching to the UI. Recognition results
 /// can arrive faster than a long chapter can be regrouped into sentences.
-private final class TranscriptProgressGate: @unchecked Sendable {
+final class TranscriptProgressGate: @unchecked Sendable {
+    typealias Publish = @Sendable (Int, Double?, String, [TimedTranscriptText]?) -> Void
+    private struct Snapshot {
+        let revision: Int
+        let progress: Double?
+        let message: String
+        let pieces: [TimedTranscriptText]?
+    }
     private let lock = NSLock()
+    private let interval: TimeInterval
+    private let publish: Publish
     private var lastTime: TimeInterval = 0
     private var lastMessage = ""
     private var sequence = 0
-    func revision(message: String, progress: Double?) -> Int? {
-        lock.lock(); defer { lock.unlock() }
+    private var pending: Snapshot?
+    private var scheduled: DispatchWorkItem?
+    private var closed = false
+
+    init(interval: TimeInterval = 0.25, publish: @escaping Publish) {
+        self.interval = interval
+        self.publish = publish
+    }
+
+    func submit(progress: Double?, message: String, pieces: [TimedTranscriptText]?) {
+        lock.lock()
+        guard !closed else { lock.unlock(); return }
+        sequence += 1
+        // A status-only update must not erase the latest unshown text.
+        let snapshot = Snapshot(revision: sequence, progress: progress,
+            message: message, pieces: pieces ?? pending?.pieces)
+        pending = snapshot
         let now = ProcessInfo.processInfo.systemUptime
-        guard message != lastMessage || now - lastTime >= 0.25 || (progress ?? 0) >= 0.99 else { return nil }
-        lastTime = now; lastMessage = message; sequence += 1
-        return sequence
+        if message != lastMessage || now - lastTime >= interval || (progress ?? 0) >= 0.99 {
+            scheduled?.cancel(); scheduled = nil; pending = nil
+            lastTime = now; lastMessage = message
+            lock.unlock()
+            publish(snapshot.revision, snapshot.progress, snapshot.message, snapshot.pieces)
+        } else {
+            if scheduled == nil {
+                let work = DispatchWorkItem { [weak self] in self?.flush() }
+                scheduled = work
+                DispatchQueue.global(qos: .utility).asyncAfter(
+                    deadline: .now() + max(0, interval - (now - lastTime)), execute: work)
+            }
+            lock.unlock()
+        }
+    }
+
+    private func flush() {
+        lock.lock()
+        guard !closed, let snapshot = pending else { lock.unlock(); return }
+        pending = nil; scheduled = nil
+        lastTime = ProcessInfo.processInfo.systemUptime; lastMessage = snapshot.message
+        lock.unlock()
+        publish(snapshot.revision, snapshot.progress, snapshot.message, snapshot.pieces)
+    }
+
+    func close() {
+        lock.lock(); defer { lock.unlock() }
+        closed = true; pending = nil
+        scheduled?.cancel(); scheduled = nil
     }
 }
 
 /// 连续文稿：打开文稿页自动生成当前章；当前章完成后下载并预生成紧邻下一章。
 /// 下载使用既有低优先级文稿通道，一次一个；旧 N 章批量自动下载已停用。
 /// 转写仍串行，当前章优先；已识别句子持续发布，词时间保留进缓存。
-/// 专名上下文先交给 DictationTranscriber；不可用时依次降级 SpeechTranscriber / SFSpeech。
+/// SpeechTranscriber 优先；不可用时带专名提示降级 DictationTranscriber / SFSpeech。
 /// 缓存：Application Support/Transcripts；可选字符时间兼容旧句级 JSON。
 struct TranscriptSentence: Codable, Equatable, Identifiable, Sendable {
     let id: Int
@@ -69,6 +119,11 @@ struct TranscriptSentence: Codable, Equatable, Identifiable, Sendable {
 
 struct TranscriptDocument: Codable, Equatable, Sendable {
     var version: Int = 1
+    // Optional so old JSON remains readable during automatic replacement.
+    // Only a successful, fully finished recognition pass gets this revision.
+    var pipelineRevision: Int? = nil
+    static let currentPipelineRevision = 2
+    var isCurrentPipeline: Bool { pipelineRevision == Self.currentPipelineRevision }
     let source: String
     let albumId: Int64
     let chapterIndex: Int
@@ -98,7 +153,85 @@ struct TranscriptCharacterTiming: Codable, Equatable, Sendable {
     let endMs: Int64
 }
 
+struct TranscriptTextRun: Sendable {
+    let text: String
+    var startMs: Int64? = nil
+    var endMs: Int64? = nil
+}
+
+struct TranscriptTextAnchor: Sendable {
+    let range: NSRange
+    let startMs: Int64
+    let endMs: Int64
+}
+
 enum TranscriptLogic {
+    /// Recognition text order is authoritative. Missing timing is interpolated
+    /// between neighboring anchors, never repaired by sorting or dropping text.
+    static func resolveTimings(_ runs: [TranscriptTextRun], startMs: Int64,
+                               endMs: Int64) -> [TimedTranscriptText] {
+        let runs = runs.filter { !$0.text.isEmpty }
+        var pieces: [TimedTranscriptText] = []
+        var cursor = max(0, startMs)
+        var index = 0
+        func isTimed(_ run: TranscriptTextRun) -> Bool {
+            guard let start = run.startMs, let end = run.endMs else { return false }
+            return start >= 0 && end >= start
+        }
+        while index < runs.count {
+            let run = runs[index]
+            if isTimed(run), let start = run.startMs, let end = run.endMs {
+                let begin = max(cursor, start)
+                let finish = max(begin + Int64(run.text.count), end)
+                pieces.append(TimedTranscriptText(text: run.text, startMs: begin, endMs: finish))
+                cursor = finish; index += 1
+            } else {
+                var next = index + 1
+                while next < runs.count && !isTimed(runs[next]) { next += 1 }
+                let count = runs[index..<next].reduce(0) { $0 + $1.text.count }
+                let finish = max(cursor + Int64(count), next < runs.count ? (runs[next].startMs ?? endMs) : endMs)
+                let begin = cursor
+                var consumed = 0
+                for untimed in runs[index..<next] {
+                    let start = begin + (finish - begin) * Int64(consumed) / Int64(count)
+                    consumed += untimed.text.count
+                    let end = begin + (finish - begin) * Int64(consumed) / Int64(count)
+                    pieces.append(TimedTranscriptText(text: untimed.text, startMs: start, endMs: end))
+                }
+                cursor = finish; index = next
+            }
+        }
+        return pieces
+    }
+
+    /// SFSpeech segment substrings are timing anchors, not the transcript. The
+    /// formatted string also contains punctuation/characters between anchors.
+    static func timedPieces(text: String, anchors: [TranscriptTextAnchor],
+                            startMs: Int64, endMs: Int64) -> [TimedTranscriptText] {
+        let string = text as NSString
+        var cursor = 0
+        var runs: [TranscriptTextRun] = []
+        for anchor in anchors.sorted(by: { $0.range.location < $1.range.location }) {
+            let range = anchor.range
+            guard range.location >= cursor, range.location <= string.length,
+                  range.length > 0, range.length <= string.length - range.location,
+                  Range(range, in: text) != nil else { continue }
+            if range.location > cursor {
+                runs.append(TranscriptTextRun(text: string.substring(with:
+                    NSRange(location: cursor, length: range.location - cursor))))
+            }
+            runs.append(TranscriptTextRun(text: string.substring(with: range),
+                startMs: anchor.startMs, endMs: anchor.endMs))
+            cursor = NSMaxRange(range)
+        }
+        if cursor < string.length { runs.append(TranscriptTextRun(text: string.substring(from: cursor))) }
+        return resolveTimings(runs, startMs: startMs, endMs: endMs)
+    }
+
+    static func usesWholeFile(range: (startMs: Int64, endMs: Int64), durationMs: Int64) -> Bool {
+        range.startMs == 0 && range.endMs == durationMs && durationMs <= 50_000
+    }
+
     /// 无词级时间时按字数+标点停顿插值（fix4 连续文稿逐字填充用）。
     static func interpolatedTimings(text: String, startMs: Int64,
                                     endMs: Int64) -> [TranscriptCharacterTiming] {
@@ -178,13 +311,14 @@ enum TranscriptLogic {
                                maxDurationMs: Int64 = 25_000) -> [TranscriptSentence] {
         // 展开到逐字时间（片段内按字数线性插值）。
         var chars: [(ch: Character, start: Int64, end: Int64)] = []
-        for piece in pieces.sorted(by: { $0.startMs < $1.startMs }) {
+        for piece in pieces {
             let text = Array(piece.text)
             guard !text.isEmpty else { continue }
-            let span = max(piece.endMs - piece.startMs, Int64(text.count))
+            let begin = max(chars.last?.end ?? 0, piece.startMs)
+            let span = max(piece.endMs - begin, Int64(text.count))
             for (i, ch) in text.enumerated() {
-                let start = piece.startMs + span * Int64(i) / Int64(text.count)
-                let end = piece.startMs + span * Int64(i + 1) / Int64(text.count)
+                let start = begin + span * Int64(i) / Int64(text.count)
+                let end = begin + span * Int64(i + 1) / Int64(text.count)
                 chars.append((ch, start, max(end, start + 1)))
             }
         }
@@ -332,6 +466,10 @@ final class ChapterTranscriptManager {
     /// 边生成边显示：已识别句子（整章完成前先给播放页渲染）。
     private(set) var partialSentences: [String: [TranscriptSentence]] = [:]
     @ObservationIgnored private var documents: [String: TranscriptDocument] = [:]
+    // Cache reads during SwiftUI rendering must not publish mutations. Publish
+    // only replacement/deletion so an already-visible legacy document refreshes
+    // even while playback is paused and no partial-document branch is observed.
+    private var documentRevision = 0
     /// 转写串行队列：一次只转一章（系统识别并发限制 + 不抢播放 CPU）。
     private var queue: [Job] = []
     private var activeJob: Job?
@@ -407,6 +545,7 @@ final class ChapterTranscriptManager {
     }
 
     func document(album: Album, chapter: Chapter) -> TranscriptDocument? {
+        _ = documentRevision
         let key = Self.key(album: album, chapter: chapter)
         if let cached = documents[key] { return cached }
         if let loaded = store.load(key: key) {
@@ -440,7 +579,7 @@ final class ChapterTranscriptManager {
 
     func phase(album: Album, chapter: Chapter) -> Phase {
         let key = Self.key(album: album, chapter: chapter)
-        if document(album: album, chapter: chapter) != nil { return .ready }
+        if document(album: album, chapter: chapter)?.isCurrentPipeline == true { return .ready }
         return phases[key] ?? .idle
     }
 
@@ -450,7 +589,9 @@ final class ChapterTranscriptManager {
     func request(album: Album, chapter: Chapter, position: Int,
                  userInitiated: Bool, allowsDownload: Bool = false) {
         let key = Self.key(album: album, chapter: chapter)
-        if document(album: album, chapter: chapter) != nil {
+        // Keep the old text visible while rebuilding once on demand. Never
+        // delete the user's cache before a complete replacement is saved.
+        if document(album: album, chapter: chapter)?.isCurrentPipeline == true {
             phases[key] = .ready
             return
         }
@@ -577,6 +718,7 @@ final class ChapterTranscriptManager {
         cancel(key: key)
         exhaustedRetryKeys.remove(key)
         documents[key] = nil
+        documentRevision &+= 1
         partialSentences[key] = nil
         phases[key] = nil
         store.delete(key: key)
@@ -680,28 +822,41 @@ final class ChapterTranscriptManager {
                 TranscriptRecognitionContext.phrases(for: album, chapter: chapter)
             }.value
             try Task.checkCancellation()
-            let progressGate = TranscriptProgressGate()
             activeProgressRevision = 0
-            let result = try await TranscriptRecognitionContext.$phrases.withValue(
-                hints) {
-                try await transcriber(fileURL) { [weak self] progress, message, partialPieces in
-                    guard let revision = progressGate.revision(message: message, progress: progress) else { return }
-                    Task.detached(priority: .utility) { [weak self] in
-                        let sentences = partialPieces.map { TranscriptLogic.buildSentences(from: $0) } ?? []
-                        await MainActor.run { [weak self] in
-                            guard let self, self.activeJob?.id == job.id,
-                                  revision > self.activeProgressRevision else { return }
-                            self.activeProgressRevision = revision
-                            self.phases[key] = .generating(progress: progress, message: message)
-                            if sentences.count > (self.partialSentences[key]?.count ?? 0) {
-                                self.partialSentences[key] = sentences
-                            }
+            let progressGate = TranscriptProgressGate { [weak self] revision, progress, message, partialPieces in
+                Task.detached(priority: .utility) { [weak self] in
+                    let sentences = partialPieces.map { TranscriptLogic.buildSentences(from: $0) }
+                    await MainActor.run { [weak self] in
+                        guard let self, self.activeJob?.id == job.id,
+                              revision > self.activeProgressRevision else { return }
+                        self.activeProgressRevision = revision
+                        self.phases[key] = .generating(progress: progress, message: message)
+                        // Same-count updates can extend or correct the last
+                        // sentence. Nil is a status update, not a text reset.
+                        if let sentences, self.partialSentences[key] != sentences {
+                            self.partialSentences[key] = sentences
                         }
                     }
                 }
             }
+            defer {
+                progressGate.close()
+                // Work already building on a detached task cannot overwrite
+                // a final document, failure or a cancelled job.
+                activeProgressRevision = .max
+            }
+            let result = try await TranscriptRecognitionContext.$phrases.withValue(
+                hints) {
+                try await transcriber(fileURL) { progress, message, partialPieces in
+                    progressGate.submit(progress: progress, message: message, pieces: partialPieces)
+                }
+            }
             try Task.checkCancellation()
+            guard !result.sentences.isEmpty else {
+                throw TranscriptError.message("没有识别到文字，文稿生成未完成")
+            }
             let document = TranscriptDocument(
+                pipelineRevision: TranscriptDocument.currentPipelineRevision,
                 source: job.album.source, albumId: job.album.albumId,
                 chapterIndex: job.chapter.index, chapterId: job.chapter.chapterId,
                 chapterTitle: job.chapter.title, engine: result.engine,
@@ -710,6 +865,7 @@ final class ChapterTranscriptManager {
             try store.save(document)
             exhaustedRetryKeys.remove(key)
             cacheDocument(document, key: key)
+            documentRevision &+= 1
             let retained = Set([playbackKey, activeJob?.key, nextPlaybackJob?.key, key].compactMap { $0 })
             phases = phases.filter { entry in
                 if case .ready = entry.value { return retained.contains(entry.key) }
@@ -827,19 +983,8 @@ enum TranscriptEngine {
         }
 
         if #available(iOS 26.0, *) {
-            // Apple documents contextualStrings for DictationTranscriber.
-            // One local pass, never a parallel second recognizer or cloud LLM.
-            if !TranscriptRecognitionContext.phrases.isEmpty {
-                do {
-                    let pieces = try await transcribeWithContextualAnalyzer(
-                        fileURL: fileURL, durationMs: durationMs, progress: progress)
-                    let sentences = TranscriptLogic.buildSentences(from: pieces)
-                    if !sentences.isEmpty {
-                        return Result(sentences: sentences, engine: "dictation-contextual", durationMs: durationMs)
-                    }
-                } catch is CancellationError { throw CancellationError() }
-                catch { progress(nil, "专名增强识别暂不可用，正在切换系统识别…", nil) }
-            }
+            // Restore the pre-Fix9 long-form recognizer as the primary engine.
+            // Metadata hints must not silently switch every book to dictation.
             do {
                 let pieces = try await transcribeWithAnalyzer(
                     fileURL: fileURL, durationMs: durationMs, progress: progress)
@@ -863,8 +1008,19 @@ enum TranscriptEngine {
                     reason = String(error.localizedDescription.prefix(60))
                 }
                 progress(nil,
-                         "新识别引擎不可用（\(reason)），改用基础识别生成文稿，速度较慢…",
+                         "新识别引擎不可用（\(reason)），正在尝试备用识别…",
                          nil)
+            }
+            if !TranscriptRecognitionContext.phrases.isEmpty {
+                do {
+                    let pieces = try await transcribeWithContextualAnalyzer(
+                        fileURL: fileURL, durationMs: durationMs, progress: progress)
+                    let sentences = TranscriptLogic.buildSentences(from: pieces)
+                    if !sentences.isEmpty {
+                        return Result(sentences: sentences, engine: "dictation-contextual", durationMs: durationMs)
+                    }
+                } catch is CancellationError { throw CancellationError() }
+                catch { progress(nil, "专名增强识别暂不可用，正在切换基础识别…", nil) }
             }
         }
         let pieces = try await transcribeWithSFSpeech(
@@ -926,6 +1082,7 @@ enum TranscriptEngine {
                     try await analyzer.finalizeAndFinish(through: lastSample)
                 } else {
                     await analyzer.cancelAndFinishNow()
+                    throw TranscriptError.message("音频分析未完成，文稿尚未保存")
                 }
                 try await reader.value
             } onCancel: {
@@ -985,6 +1142,7 @@ enum TranscriptEngine {
                     try await analyzer.finalizeAndFinish(through: lastSample)
                 } else {
                     await analyzer.cancelAndFinishNow()
+                    throw TranscriptError.message("音频分析未完成，文稿尚未保存")
                 }
                 try await reader.value
             } onCancel: {
@@ -1008,36 +1166,19 @@ enum TranscriptEngine {
 
     @available(iOS 26.0, *)
     private static func pieces(text: AttributedString, range: CMTimeRange) -> [TimedTranscriptText] {
-        var pieces: [TimedTranscriptText] = []
-        for run in text.runs {
+        let runs = text.runs.map { run -> TranscriptTextRun in
             let fragment = String(text[run.range].characters)
-            guard !fragment.isEmpty else { continue }
-            if let range = run.audioTimeRange,
-               range.start.seconds.isFinite, range.end.seconds.isFinite {
-                pieces.append(TimedTranscriptText(
-                    text: fragment,
-                    startMs: Int64(range.start.seconds * 1000),
-                    endMs: Int64(range.end.seconds * 1000)))
-            } else if range.start.seconds.isFinite,
-                      range.end.seconds.isFinite {
-                // 无逐词时间戳的 run 用整段范围兜底（切句时线性插值）。
-                pieces.append(TimedTranscriptText(
-                    text: fragment,
-                    startMs: Int64(range.start.seconds * 1000),
-                    endMs: Int64(range.end.seconds * 1000)))
+            if let timing = run.audioTimeRange, timing.start.seconds.isFinite,
+               timing.end.seconds.isFinite {
+                return TranscriptTextRun(text: fragment,
+                    startMs: Int64(timing.start.seconds * 1000),
+                    endMs: Int64(timing.end.seconds * 1000))
             }
+            return TranscriptTextRun(text: fragment)
         }
-        if pieces.isEmpty {
-            let fragment = String(text.characters)
-            if !fragment.isEmpty, range.start.seconds.isFinite {
-                pieces.append(TimedTranscriptText(
-                    text: fragment,
-                    startMs: Int64(range.start.seconds * 1000),
-                    endMs: Int64(max(range.end.seconds,
-                                     range.start.seconds) * 1000)))
-            }
-        }
-        return pieces
+        let start = range.start.seconds.isFinite ? Int64(range.start.seconds * 1000) : 0
+        let end = range.end.seconds.isFinite ? Int64(range.end.seconds * 1000) : start
+        return TranscriptLogic.resolveTimings(runs, startMs: start, endMs: end)
     }
 
     // MARK: - SFSpeech 降级（50 秒分段）
@@ -1049,9 +1190,20 @@ enum TranscriptEngine {
             locale: Locale(identifier: "zh-CN")), recognizer.isAvailable else {
             throw TranscriptError.unavailable
         }
+        return try await transcribeSegments(durationMs: durationMs, progress: progress) { range in
+            try await recognizeSegment(asset: asset, fileURL: fileURL, range: range,
+                                       durationMs: durationMs, recognizer: recognizer)
+        }
+    }
+
+    /// Keep retry/completeness independent of the platform recognizer so a
+    /// single failed segment can be tested without speech models or network.
+    static func transcribeSegments(
+        durationMs: Int64, progress: @escaping Progress,
+        recognize: ((startMs: Int64, endMs: Int64)) async throws -> [TimedTranscriptText]
+    ) async throws -> [TimedTranscriptText] {
         let ranges = TranscriptLogic.segmentRanges(durationMs: durationMs)
         var pieces: [TimedTranscriptText] = []
-        var failedSegments = 0
         for (index, range) in ranges.enumerated() {
             try Task.checkCancellation()
             progress(Double(index) / Double(max(ranges.count, 1)),
@@ -1060,26 +1212,21 @@ enum TranscriptEngine {
             var segmentPieces: [TimedTranscriptText]?
             for _ in 0..<2 where segmentPieces == nil {
                 do {
-                    segmentPieces = try await recognizeSegment(
-                        asset: asset, fileURL: fileURL, range: range,
-                        recognizer: recognizer)
+                    segmentPieces = try await recognize(range)
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
-                    segmentPieces = nil // 重试一次，仍失败跳过该段
+                    segmentPieces = nil // 重试一次；仍失败则整章不得标记完成
                 }
             }
-            if let segmentPieces {
-                pieces.append(contentsOf: segmentPieces)
-                progress(Double(index + 1) / Double(max(ranges.count, 1)),
-                         "正在生成文稿…（基础识别 \(index + 1)/\(ranges.count) 段）",
-                         pieces)
-            } else {
-                failedSegments += 1
+            guard let segmentPieces else {
+                throw TranscriptError.message("第 \(index + 1)/\(ranges.count) 段识别未完成，文稿未保存为完整结果")
             }
-        }
-        if pieces.isEmpty, failedSegments > 0 {
-            throw TranscriptError.message("基础识别失败，文稿生成未完成，可重试")
+            // An empty FINAL result may be real silence; an error/timeout may
+            // never masquerade as either silence or a successful partial.
+            pieces.append(contentsOf: segmentPieces)
+            progress(Double(index + 1) / Double(max(ranges.count, 1)),
+                     "正在生成文稿…（基础识别 \(index + 1)/\(ranges.count) 段）", pieces)
         }
         return pieces
     }
@@ -1088,10 +1235,9 @@ enum TranscriptEngine {
     /// 整章不超过一段时直接识别原文件，省一次导出。
     private static func recognizeSegment(
         asset: AVURLAsset, fileURL: URL,
-        range: (startMs: Int64, endMs: Int64),
+        range: (startMs: Int64, endMs: Int64), durationMs: Int64,
         recognizer: SFSpeechRecognizer) async throws -> [TimedTranscriptText] {
-        let isWholeFile = range.startMs == 0
-            && range.endMs - range.startMs <= 50_000
+        let isWholeFile = TranscriptLogic.usesWholeFile(range: range, durationMs: durationMs)
         var segmentURL = fileURL
         var tempURL: URL?
         if !isWholeFile {
@@ -1138,16 +1284,16 @@ enum TranscriptEngine {
         }
     }
 
-    /// 文件识别一段。partial 结果观察：长静音会让识别上下文重置、
-    /// 新结果不再含前文——检测到时间回退就把已攒片段提交拼接，
-    /// 只认 final 会丢掉静音前的内容。超时兜底防任务永不回调挂死。
+    /// One short file per recognition task. Partial callbacks are revisions of
+    /// that file, not independent chunks. Only FINAL results can be committed.
+    /// A timeout/error fails the segment so the existing retry path can run.
     private static func recognizeFile(
         url: URL, recognizer: SFSpeechRecognizer) async throws -> [TimedTranscriptText] {
         let request = SFSpeechURLRecognitionRequest(url: url)
         request.shouldReportPartialResults = true
         request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
         request.contextualStrings = TranscriptRecognitionContext.phrases
-        request.taskHint = .dictation
+        request.taskHint = .unspecified
         request.addsPunctuation = true
         let box = SegmentRecognitionBox()
         return try await withTaskCancellationHandler {
@@ -1187,14 +1333,12 @@ private final class TimedTextBox: @unchecked Sendable {
 }
 
 /// SFSpeech 单段识别状态机：continuation 只 resume 一次，
-/// partial 重置拼接、final/错误/超时/取消统一收口。
-private final class SegmentRecognitionBox: @unchecked Sendable {
+/// partial 不提交；final/错误/超时/取消只完成一次。
+final class SegmentRecognitionBox: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<[TimedTranscriptText], Error>?
     private var task: SFSpeechRecognitionTask?
     private var timeoutWork: DispatchWorkItem?
-    private var committed: [TimedTranscriptText] = []
-    private var current: [TimedTranscriptText] = []
     private var finished = false
 
     func start(continuation: CheckedContinuation<[TimedTranscriptText], Error>) {
@@ -1210,66 +1354,46 @@ private final class SegmentRecognitionBox: @unchecked Sendable {
 
     func attach(task: SFSpeechRecognitionTask) {
         lock.lock()
-        self.task = task
         let alreadyFinished = finished
+        if !alreadyFinished { self.task = task }
         lock.unlock()
         if alreadyFinished { task.cancel() }
     }
 
     func attach(timeout: DispatchWorkItem) {
         lock.lock()
-        timeoutWork = timeout
+        let alreadyFinished = finished
+        if !alreadyFinished { timeoutWork = timeout }
         lock.unlock()
+        if alreadyFinished { timeout.cancel() }
     }
 
     func handle(result: SFSpeechRecognitionResult?, error: Error?) {
-        lock.lock()
-        guard !finished else {
-            lock.unlock()
-            return
+        if let error { finish(.failure(error)); return }
+        guard let result else { return }
+        // Cumulative partial snapshots may revise/drop earlier hypotheses.
+        // Never append snapshots together or seal them on timeout.
+        guard result.isFinal else { return }
+        let transcription = result.bestTranscription
+        let anchors = transcription.segments.compactMap { segment -> TranscriptTextAnchor? in
+            guard segment.timestamp.isFinite, segment.duration.isFinite else { return nil }
+            return TranscriptTextAnchor(range: segment.substringRange,
+                startMs: Int64(segment.timestamp * 1000),
+                endMs: Int64((segment.timestamp + segment.duration) * 1000))
         }
-        if let result {
-            let segments = result.bestTranscription.segments.map {
-                TimedTranscriptText(
-                    text: $0.substring,
-                    startMs: Int64($0.timestamp * 1000),
-                    endMs: Int64(($0.timestamp + $0.duration) * 1000))
-            }.filter { !$0.text.isEmpty }
-            // 上下文重置：新结果时间明显回退到已攒片段之前，
-            // 先提交旧片段再开始新一轮，避免静音前内容被覆盖丢失。
-            if let first = segments.first, let last = current.last,
-               first.startMs < last.endMs - 1000 {
-                committed.append(contentsOf: current)
-                current = []
-            }
-            if !segments.isEmpty { current = segments }
-            if result.isFinal {
-                let all = committed + current
-                lock.unlock()
-                finish(.success(all))
-                return
-            }
-            lock.unlock()
-            return
-        }
-        let all = committed + current
-        lock.unlock()
-        if !all.isEmpty {
-            finish(.success(all))
-        } else {
-            finish(.failure(error ?? TranscriptError.unavailable))
-        }
+        let end = anchors.map(\.endMs).max() ?? 0
+        receive(pieces: TranscriptLogic.timedPieces(text: transcription.formattedString,
+            anchors: anchors, startMs: 0, endMs: end), isFinal: true, error: nil)
+    }
+
+    // Shared completion seam for callback/timeout/cancellation regression tests.
+    func receive(pieces: [TimedTranscriptText], isFinal: Bool, error: Error?) {
+        if let error { finish(.failure(error)) }
+        else if isFinal { finish(.success(pieces)) }
     }
 
     func timeout() {
-        lock.lock()
-        let all = committed + current
-        lock.unlock()
-        if !all.isEmpty {
-            finish(.success(all))
-        } else {
-            finish(.failure(TranscriptError.message("基础识别超时")))
-        }
+        finish(.failure(TranscriptError.message("基础识别超时，文稿尚未完成")))
     }
 
     func cancel() {
