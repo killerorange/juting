@@ -52,7 +52,7 @@ struct ContentView: View {
             .animation(.easeInOut(duration: 0.25), value: miniPlayerHiddenForSelection)
             .ignoresSafeArea(.keyboard)
         }
-        .sheet(isPresented: $showPlayer) {
+        .fullScreenCover(isPresented: $showPlayer) {
             PlayerScreen()
         }
         .environment(\.openPlayer, { showPlayer = true })
