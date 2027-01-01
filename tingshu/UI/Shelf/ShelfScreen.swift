@@ -120,18 +120,19 @@ private struct ShelfLibraryContent: View {
             .disabled(saving)
             .modifier(EmbeddedTitleModifier(embedded: embedded, title: "书架"))
             .navigationDestination(item: $openedBook) { AlbumScreen(album: $0) }
-            .alert("移出书架？", isPresented: Binding(
-                get: { bookToRemove != nil },
-                set: { if !$0 { bookToRemove = nil } }
-            )) {
-                Button("取消", role: .cancel) { bookToRemove = nil }
-                Button("移出书架", role: .destructive) {
-                    if let book = bookToRemove {
-                        bookToRemove = nil
-                        Task { await deleteFavorites([book.toAlbum().listeningKey]) }
-                    }
+            .jutingDeleteConfirm(
+                isPresented: Binding(
+                    get: { bookToRemove != nil },
+                    set: { if !$0 { bookToRemove = nil } }),
+                title: "移出书架？",
+                message: "《\(jutingTruncatedBookTitle(bookToRemove?.title ?? ""))》将从书架移除，仅移除收藏，收听记录保留。",
+                confirmTitle: "移出书架"
+            ) {
+                if let book = bookToRemove {
+                    bookToRemove = nil
+                    Task { await deleteFavorites([book.toAlbum().listeningKey]) }
                 }
-            } message: { Text("仅移除收藏，收听记录保留。") }
+            }
             .alert("书架保存失败，请重试", isPresented: $saveError) { Button("知道了") {} }
             .alert("暂时无法播放，请稍后重试", isPresented: $playFailed) { Button("知道了") {} }
             .onAppear {
