@@ -20,12 +20,14 @@ struct ContentView: View {
     @State private var didRestoreOnLaunch = false
     @State private var showStorageRecovery = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         ZStack {
             TabView(selection: $selectedTab) {
                 Tab("听书", systemImage: "headphones", value: 0) {
                     ListeningHomeScreen(onOpenPlayer: { showPlayer = true })
+                        .environment(\.coverPrefetchEnabled, selectedTab == 0 && !showPlayer && scenePhase == .active)
                 }
                 Tab("设置", systemImage: "gearshape", value: 1) {
                     MineScreen()
@@ -36,6 +38,7 @@ struct ContentView: View {
                         onOpenAlbum: { _ in },
                         onOpenPlayer: { showPlayer = true }
                     )
+                    .environment(\.coverPrefetchEnabled, selectedTab == 2 && !showPlayer && scenePhase == .active)
                 }
             }
             .tint(Color.accentColor) // 白蓝基调：底栏选中/链接/segmented 统一系统蓝
@@ -69,6 +72,9 @@ struct ContentView: View {
         .environment(\.openPlayer, { showPlayer = true })
         .environment(\.setMiniPlayerHidden, { miniPlayerHiddenForSelection = $0 })
         .transaction { if reduceMotion { $0.animation = nil } }
+        .onChange(of: scenePhase) { _, phase in
+            CoverImagePrefetchPolicy.shared.setForeground(phase == .active)
+        }
         .alert("数据恢复提示", isPresented: $showStorageRecovery) {
             Button("知道了", role: .cancel) {}
         } message: { Text(container?.storageRecoveryMessage ?? "") }
@@ -89,6 +95,7 @@ struct ContentView: View {
             }
         }
         .task {
+            CoverImagePrefetchPolicy.shared.setForeground(scenePhase == .active)
             // Let the shelf shell mount before optional restore/prewarm work.
             await Task.yield()
             guard !Task.isCancelled else { return }
