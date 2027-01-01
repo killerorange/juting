@@ -32,9 +32,7 @@ struct AlbumScreen: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.openPlayer) private var openPlayer
     @Environment(\.setMiniPlayerHidden) private var setMiniPlayerHidden
-    // v2.0.10：详情页相关推荐（本地收藏/历史，纯函数打分）
     @Query private var allFavorites: [FavoriteModel]
-    @Query private var allHistory: [HistoryModel]
 
     /// 章节固定正序展示，position 始终对应原播放队列下标。
     private struct DirectoryRow: Identifiable {
@@ -46,31 +44,6 @@ struct AlbumScreen: View {
     private var displayedChapters: [DirectoryRow] {
         let range = ChapterRanges.bounds(total: chapters.count, group: selectedGroup)
         return range.map { DirectoryRow(position: $0, chapter: chapters[$0]) }
-    }
-
-    /// v2.0.10：相关推荐候选 = 本地收藏 + 历史（去重），纯函数打分。
-    private var relatedAlbums: [RecommendationService.Candidate] {
-        var seen = Set<String>()
-        var candidates: [RecommendationService.Candidate] = []
-        for f in allFavorites {
-            let key = "\(f.src)_\(f.albumId)"
-            guard seen.insert(key).inserted else { continue }
-            candidates.append(.init(src: f.src, albumId: f.albumId, title: f.title,
-                                    author: f.author, teller: f.teller, category: nil,
-                                    coverUrl: f.coverUrl, playCount: nil))
-        }
-        for h in allHistory {
-            let key = "\(h.src)_\(h.albumId)"
-            guard seen.insert(key).inserted else { continue }
-            candidates.append(.init(src: h.src, albumId: h.albumId, title: h.albumTitle,
-                                    author: nil, teller: nil, category: nil,
-                                    coverUrl: h.coverUrl, playCount: nil))
-        }
-        let selfCandidate = RecommendationService.Candidate(
-            src: album.source, albumId: album.albumId, title: album.title,
-            author: album.author, teller: album.teller, category: album.category,
-            coverUrl: album.coverUrl, playCount: album.playCount.map { Int($0) })
-        return RecommendationService.related(to: selfCandidate, from: candidates)
     }
 
     /// 详情页收藏态直接读 SwiftData 查询，与书架同源；播放页回读同一仓库。
@@ -283,32 +256,6 @@ struct AlbumScreen: View {
                 Text("章节")
             }
 
-            // v2.0.10：相关推荐（基于本地收藏/历史的作者/播音/音源匹配）
-            if !relatedAlbums.isEmpty {
-                Section("相关推荐") {
-                    ForEach(relatedAlbums, id: \.id) { c in
-                        NavigationLink {
-                            AlbumScreen(album: Album(
-                                albumId: c.albumId, title: c.title, author: c.author,
-                                teller: c.teller, coverUrl: c.coverUrl, intro: nil,
-                                category: c.category, categoryId: nil, type: nil,
-                                typeId: nil, status: nil, chapterCount: nil,
-                                updatedAt: nil, playCount: nil, available: nil,
-                                source: c.src, detailPath: nil))
-                        } label: {
-                            HStack {
-                                CoverImage(url: c.coverUrl, size: 40, source: c.src)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(c.title).font(.subheadline).lineLimit(1)
-                                    if let a = c.author, !a.isEmpty {
-                                        Text(a).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
         }
         .listStyle(.insetGrouped)
         // 非选择模式留白避开迷你播放条；选择模式迷你条隐藏，操作条走
