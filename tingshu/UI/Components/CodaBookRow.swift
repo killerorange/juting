@@ -11,6 +11,7 @@ struct CodaBookRow: View, Equatable {
     var trailingText: String? = nil
     @ScaledMetric(relativeTo: .body) private var artworkSize: CGFloat = 48
     @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 64
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.title == rhs.title && lhs.subtitle == rhs.subtitle
@@ -20,21 +21,25 @@ struct CodaBookRow: View, Equatable {
 
     var body: some View {
         HStack(spacing: 12) {
-            CoverImage(url: coverURL, size: artworkSize, source: source, cornerRadius: 6)
+            CoverImage(url: coverURL, size: min(artworkSize, 72), source: source, cornerRadius: 6)
             VStack(alignment: .leading, spacing: 4) {
                 Text(title).font(.body.weight(.medium)).foregroundStyle(.primary)
-                    .lineLimit(1).truncationMode(.tail)
-                Text(subtitle).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    .lineLimit(typeSize.isAccessibilitySize ? 3 : 1).truncationMode(.tail)
+                Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
+                    .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
+                if typeSize.isAccessibilitySize, let trailingText, !trailingText.isEmpty {
+                    Text(trailingText).font(.footnote).foregroundStyle(.secondary)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if let trailingText {
+            if !typeSize.isAccessibilitySize, let trailingText, !trailingText.isEmpty {
                 Text(trailingText).font(.footnote.monospacedDigit()).foregroundStyle(.tertiary)
                     .lineLimit(1)
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .frame(height: rowHeight)
+        .frame(minHeight: rowHeight)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
     }
