@@ -85,6 +85,7 @@ struct PlayerScreen: View {
     // Coda portrait 共享封面/控制区自动隐藏状态。
     @State private var portraitArtworkPageFrame: CGRect = .zero
     @State private var portraitControlsCollapsed = false
+    @State private var portraitControlsInteractionActive = false
     @State private var portraitControlsHeight: CGFloat = 320
     @State private var portraitControlsActivityGeneration = 0
     @State private var bounceScale: CGFloat = 1
@@ -127,6 +128,7 @@ struct PlayerScreen: View {
                     .ignoresSafeArea()
             }
         }
+        .ignoresSafeArea(.keyboard, edges: .bottom)
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
         .preferredColorScheme(.dark)
@@ -187,7 +189,8 @@ struct PlayerScreen: View {
             .padding(.top, 8)
             .frame(width: 180, height: height, alignment: .top)
             .contentShape(Rectangle())
-            .onTapGesture { dismiss() }
+            // Coda IOSNowPlayingPresentation: iOS 18+ zoom owns the pan.
+            .accessibilityAction(named: Text("关闭播放页")) { dismiss() }
             .accessibilityLabel("下拉关闭播放页")
             .accessibilityIdentifier("player_collapse")
             .accessibilityAddTraits(.isButton)
@@ -258,6 +261,14 @@ struct PlayerScreen: View {
         }
         .frame(width: width)
         .fixedSize(horizontal: false, vertical: true)
+        .background {
+            NowPlayingControlsTouchObserver(isEnabled: !portraitControlsCollapsed) { active in
+                portraitControlsInteractionActive = active
+            }
+        }
+        .onChange(of: portraitControlsInteractionActive) { _, _ in
+            registerPortraitControlsActivity()
+        }
     }
 
     private func controlLayer<Content: View>(
@@ -309,7 +320,8 @@ struct PlayerScreen: View {
             }
             .task(id: portraitControlsActivityGeneration) {
                 guard !showsArtwork, pm?.isPlaying == true,
-                      !portraitControlsCollapsed, !playerVoiceOverEnabled
+                      !portraitControlsCollapsed, !playerVoiceOverEnabled,
+                      !portraitControlsInteractionActive
                 else { return }
                 do { try await Task.sleep(for: .seconds(3)) } catch { return }
                 guard !Task.isCancelled else { return }
@@ -329,6 +341,7 @@ struct PlayerScreen: View {
     }
 
     private func togglePortraitControlsFromTap() {
+        guard !portraitControlsInteractionActive else { return }
         guard !portraitControlsCollapsed, !playerVoiceOverEnabled else {
             registerPortraitControlsActivity()
             return
@@ -344,7 +357,8 @@ struct PlayerScreen: View {
             registerPortraitControlsActivity()
         } else {
             guard pm?.isPlaying == true, !showsArtwork,
-                  !playerVoiceOverEnabled, !portraitControlsCollapsed
+                  !playerVoiceOverEnabled, !portraitControlsCollapsed,
+                  !portraitControlsInteractionActive
             else { return }
             portraitControlsActivityGeneration &+= 1
             withAnimation(portraitInterfaceAnimation(duration: 0.34)) {
@@ -954,44 +968,19 @@ struct PlayerScreen: View {
                 if pm.sleepConfig.mode != .off {
                     Section { Text(timerStatusText(pm)) }
                 }
-                menuCheckButton("关闭", selected: pm.sleepConfig.mode == .off) {
-                    applyTimer(pm, mode: .off)
-                }
-                Menu("按章节") {
-                    ForEach(1...3, id: \.self) { count in
-                        menuCheckButton(
-                            "听完 \(count) 章后停止",
-                            selected: pm.sleepConfig.mode == .endOfChapter
-                                && pm.sleepConfig.chapters == count) {
-                            applyTimer(pm, mode: .endOfChapter,
-                                       chapters: count)
-                        }
+                // Coda SleepTimerMenu: a single native menu, no cascading panels.
+                ForEach([15, 30, 45, 60, 90], id: \.self) { minutes in
+                    menuCheckButton(
+                        "\(minutes) 分钟",
+                        selected: pm.sleepConfig.mode == .countdown
+                            && pm.sleepConfig.minutes == minutes) {
+                        applyTimer(pm, mode: .countdown, minutes: minutes)
                     }
                 }
-                Menu("倒计时") {
-                    ForEach([5, 10, 15, 30, 45, 60, 90], id: \.self) { minutes in
-                        menuCheckButton(
-                            "\(minutes) 分钟",
-                            selected: pm.sleepConfig.mode == .countdown
-                                && pm.sleepConfig.minutes == minutes) {
-                            applyTimer(pm, mode: .countdown, minutes: minutes)
-                        }
-                    }
-                }
-                Menu("定点") {
-                    ForEach(0..<24, id: \.self) { hour in
-                        Menu(String(format: "%02d 时", hour)) {
-                            ForEach([0, 15, 30, 45], id: \.self) { minute in
-                                let minuteOfDay = hour * 60 + minute
-                                menuCheckButton(
-                                    String(format: "%02d:%02d", hour, minute),
-                                    selected: pm.sleepConfig.mode == .scheduledTime
-                                        && pm.sleepConfig.minuteOfDay == minuteOfDay) {
-                                    applyTimer(pm, mode: .scheduledTime,
-                                               minuteOfDay: minuteOfDay)
-                                }
-                            }
-                        }
+                if active {
+                    Divider()
+                    Button("取消睡眠定时", role: .destructive) {
+                        applyTimer(pm, mode: .off)
                     }
                 }
             }
@@ -1700,10 +1689,8 @@ private struct RoutePickerButton: UIViewRepresentable {
 //    使用 Coda KaraokeGlyphRenderer，连续段落仅提供文字与时间绑定。
 // 4. 跟随采用 Coda 行级延迟重映射与精确时间间隔弹簧；当前视觉行才重绘，
 //    其余行只做合成位移。为连续正文加行框不重叠约束，浏览停手 3 秒后恢复。
-// 5. 控制区自动隐藏：照 Coda 3 秒收起/点空白切换/分层 offset 与延迟；
-//    未移植 NowPlayingControlsTouchObserver 的触摸中防收起（橘听控制区
-//    交互都会经 isPlaying/页面变化重置计时，拖动进度中不收起靠
-//    scrubber 自身状态，极端长按拖动 >3s 可能收起，点空白可唤回）。
+// 5. 控制区自动隐藏：Coda 3秒计时/分层offset与延迟，直接接入其
+//    NowPlayingControlsTouchObserver，按住控制区时暂停淡出，释放后重新计时。
 // 6. 呈现：ContentView 与迷你条共享系统 zoom source，照 Coda iOS 18+
 //    fullScreenCover + navigationTransition，交互下拉缩小由系统接管。
 // 7. 音质胶囊→倍速胶囊、随机→月亮睡眠定时、评论/队列/歌词→
