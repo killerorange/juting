@@ -24,7 +24,8 @@ final class LaunchAndUpdateTests: XCTestCase {
         XCTAssertFalse(content.contains("SplashView"), "无启动页覆盖层")
         XCTAssertFalse(content.contains("showSplash"))
         XCTAssertFalse(content.contains("preloadReady"), "无就绪信号等待")
-        XCTAssertTrue(content.contains("await LaunchPreloader.run(container: container)"))
+        XCTAssertFalse(content.contains("await LaunchPreloader.run(container: container)"),
+                       "首帧不得拉发现页元数据；封面由挂载后的列表按本地缓存预热")
         XCTAssertTrue(content.contains("XCTestConfigurationFilePath"),
                       "预热须跳过测试宿主，避免 CI 被请求拖慢")
     }
