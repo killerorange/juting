@@ -2,8 +2,14 @@ import SwiftUI
 
 /// Coda DesignSystem/Theme.swift motion tokens used by the adapted pages.
 enum CodaPageMotion {
+    static let quick = Animation.easeOut(duration: 0.15)
     static let standard = Animation.easeInOut(duration: 0.25)
+    static let smooth = Animation.easeInOut(duration: 0.35)
     static let spring = Animation.spring(response: 0.35, dampingFraction: 0.7)
+    static let bouncy = Animation.spring(response: 0.4, dampingFraction: 0.6)
+    static let snappy = Animation.spring(response: 0.25, dampingFraction: 0.8)
+    // CachedAsyncImage uses its own artwork fade rather than page motion.
+    static let artwork = Animation.easeIn(duration: 0.22)
 }
 
 /// Coda ButtonStyles.ChipButtonStyle (iOS branch), with the app's accent binding.
