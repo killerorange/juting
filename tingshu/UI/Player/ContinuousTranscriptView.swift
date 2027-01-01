@@ -39,32 +39,16 @@ private struct TranscriptVisualLine {
     let sentence: Int
 }
 
-/// Cached white glyph image: display ticks only repaint a changing wipe.
-/// Other visual rows move through compositor transforms without retypesetting.
+/// Coda native karaoke host with Juting's pre-wrapped continuous-text data.
+/// Glyph tile caches, lift, emphasis, glow and dirty rects live in the Coda renderer.
 private final class TranscriptLineView: UIView {
-    private let row: TranscriptVisualLine
-    private let image: UIImage
-    private let fontSize: CGFloat
-    private var time = -Double.greatestFiniteMagnitude
-    private var signature: [Int] = []
+    private var renderer = KaraokeGlyphRenderer()
+    private var time: TimeInterval = 0
     var seekAction: (() -> Void)?
-    private static let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceGray(),
-        colors: [CGColor(gray: 1, alpha: 1), CGColor(gray: 1, alpha: 0)] as CFArray, locations: [0, 1])!
 
-    init(row: TranscriptVisualLine, fontSize: CGFloat, scale: CGFloat) {
-        self.row = row
-        self.fontSize = fontSize
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = scale
-        image = UIGraphicsImageRenderer(size: row.frame.size, format: format).image { renderer in
-            let context = renderer.cgContext
-            context.textMatrix = .identity
-            context.translateBy(x: 0, y: row.frame.height)
-            context.scaleBy(x: 1, y: -1)
-            context.textPosition = CGPoint(x: 0, y: row.frame.height - row.baseline)
-            CTLineDraw(row.line, context)
-        }
-        super.init(frame: row.frame)
+    init(row: TranscriptVisualLine, fontSize: CGFloat) {
+        // Coda KaraokeLineView reserves 8pt for glyph lift and glow on every edge.
+        super.init(frame: row.frame.insetBy(dx: -8, dy: -8))
         isOpaque = false
         backgroundColor = .clear
         contentMode = .topLeft
@@ -73,48 +57,42 @@ private final class TranscriptLineView: UIView {
         accessibilityLabel = row.text
         accessibilityTraits = .button
         accessibilityHint = "跳转到这句文稿"
+        let attributed = NSAttributedString(string: row.text, attributes: [
+            .font: UIFont.systemFont(ofSize: fontSize, weight: .bold),
+            .foregroundColor: UIColor.white
+        ])
+        let timings = zip(row.text, row.glyphs).map { character, glyph in
+            let start = Double(glyph.time.startMs) / 1000
+            let end = Double(glyph.time.endMs) / 1000
+            return LyricTimingTextAttribute(startTime: start, endTime: end,
+                syllableStartTime: start, syllableEndTime: end, characterIndex: 0, characterCount: 1,
+                wordStartTime: start, wordEndTime: end, wordCharacterIndex: 0, wordCharacterCount: 1,
+                usesWordTimingForLongTone: false, isWhitespace: character.isWhitespace)
+        }
+        renderer.update(attributed: attributed, timings: timings, size: fontSize)
+        setNeedsDisplay()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
     override func accessibilityActivate() -> Bool { seekAction?(); return true }
 
     func update(time: Double) {
-        let next = row.glyphs.map { Int((Self.reveal(time, $0.time) * 1024).rounded()) }
-        guard next != signature else { return }
-        signature = next
-        self.time = time
-        setNeedsDisplay()
-    }
-    // Coda LyricHighlightRevealProgress.smootherStep (regular spoken glyphs).
-    private static func reveal(_ time: Double, _ timing: TranscriptCharacterTiming) -> Double {
-        let p = min(1, max(0, (time - Double(timing.startMs)) / Double(max(1, timing.endMs - timing.startMs))))
-        return p * p * p * (p * (p * 6 - 15) + 10)
+        self.time = time / 1000
+        if let dirty = renderer.invalidatedRect(at: self.time) {
+            // Coda KaraokeLineView.step converts its bottom-up renderer rect.
+            let visible = CGRect(x: dirty.minX, y: bounds.height - dirty.maxY,
+                width: dirty.width, height: dirty.height).intersection(bounds)
+            if !visible.isEmpty { setNeedsDisplay(visible) }
+        }
     }
     override func draw(_ rect: CGRect) {
         guard let context = UIGraphicsGetCurrentContext() else { return }
-        image.draw(in: bounds, blendMode: .normal, alpha: 0.28) // Coda unsung ink
-        for glyph in row.glyphs {
-            let progress = Self.reveal(time, glyph.time)
-            guard progress > 0 else { continue }
-            let start = CTLineGetOffsetForStringIndex(row.line, glyph.range.location, nil)
-            let end = CTLineGetOffsetForStringIndex(row.line, NSMaxRange(glyph.range), nil)
-            let box = CGRect(x: min(start, end), y: 0, width: abs(end - start), height: bounds.height)
-            guard box.width > 0 else { continue }
-            context.saveGState()
-            context.clip(to: box)
-            if progress >= 1 { image.draw(in: bounds) }
-            else {
-                context.beginTransparencyLayer(in: box, auxiliaryInfo: nil)
-                image.draw(in: bounds)
-                context.setBlendMode(.destinationIn)
-                let feather = min(box.width * 0.45, fontSize * 0.22)
-                let front = box.minX - feather + (box.width + 2 * feather) * progress
-                context.drawLinearGradient(Self.gradient,
-                    start: CGPoint(x: front - feather, y: 0), end: CGPoint(x: front + feather, y: 0),
-                    options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
-                context.endTransparencyLayer()
-            }
-            context.restoreGState()
-        }
+        context.saveGState()
+        context.textMatrix = .identity
+        context.translateBy(x: 0, y: bounds.height)
+        context.scaleBy(x: 1, y: -1)
+        renderer.draw(in: bounds.insetBy(dx: 8, dy: 8), context: context,
+                      at: time, scale: max(2, traitCollection.displayScale))
+        context.restoreGState()
     }
 }
 
@@ -194,6 +172,10 @@ final class ContinuousTranscriptScrollView: UIScrollView, UIScrollViewDelegate {
         let old = self.inputs
         self.inputs = inputs
         controlsVisible = inputs.controlsVisible
+        if old?.presented != inputs.presented {
+            needsFollow = true
+            setNeedsLayout()
+        }
         if old?.bottomOverlayHeight != inputs.bottomOverlayHeight {
             needsFollow = true; setNeedsLayout()
         }
@@ -207,7 +189,7 @@ final class ContinuousTranscriptScrollView: UIScrollView, UIScrollViewDelegate {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        guard bounds.width > 0 else { return }
+        guard bounds.width > 0, inputs?.presented == true else { return }
         if layoutDirty || layoutWidth != bounds.width { rebuildLayout() }
         let height = (rows.last?.frame.maxY ?? 0) + bounds.height - visibleHeight * 0.36
         let size = CGSize(width: bounds.width, height: max(bounds.height, height))
@@ -287,6 +269,22 @@ final class ContinuousTranscriptScrollView: UIScrollView, UIScrollViewDelegate {
         }
         return min(lo, rows.count - 1)
     }
+    // Coda virtualizes its lyric rows. Our continuous-text adapter uses binary
+    // bounds too: a long chapter must not be scanned at display-link cadence.
+    private func visibleRows(in rect: CGRect) -> Range<Int> {
+        var lo = 0, hi = rows.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if rows[mid].frame.maxY < rect.minY { lo = mid + 1 } else { hi = mid }
+        }
+        let first = lo
+        hi = rows.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if rows[mid].frame.minY <= rect.maxY { lo = mid + 1 } else { hi = mid }
+        }
+        return first..<lo
+    }
     private func refresh() {
         guard !refreshing, !layoutDirty, bounds.width > 0, let inputs, inputs.presented else { return }
         refreshing = true
@@ -295,24 +293,26 @@ final class ContinuousTranscriptScrollView: UIScrollView, UIScrollViewDelegate {
         guard time.isFinite else { return }
         if !browsing, let line = activeLine(at: time), line != followedLine || needsFollow { follow(line) }
         let offset = animator == nil ? contentOffset.y : (layer.presentation()?.bounds.origin.y ?? contentOffset.y)
-        var viewport = CGRect(x: 0, y: offset, width: bounds.width, height: bounds.height)
+        let viewport = CGRect(x: 0, y: offset, width: bounds.width, height: bounds.height)
+        var visible = Set(visibleRows(in: viewport))
         if let movement {
-            viewport = viewport.union(CGRect(x: 0, y: movement.destination, width: bounds.width, height: bounds.height))
+            visible.formUnion(visibleRows(in: CGRect(x: 0, y: movement.destination,
+                width: bounds.width, height: bounds.height)))
         }
         let active = TranscriptLogic.sentenceIndex(atMs: Int64(max(0, time)), sentences: sentences)
         let styleChanged = active != lastActiveSentence || browsing != lastBrowsing
-        for (index, view) in Array(mounted) where !rows[index].frame.intersects(viewport) {
+        for (index, view) in Array(mounted) where !visible.contains(index) {
             view.removeFromSuperview(); mounted[index] = nil
         }
         CATransaction.begin(); CATransaction.setDisableActions(true)
         var previousBottom = -CGFloat.greatestFiniteMagnitude
-        for index in rows.indices where rows[index].frame.intersects(viewport) {
+        for index in visible.sorted() {
             let row = rows[index]
             let isNew = mounted[index] == nil
             let view: TranscriptLineView
             if let existing = mounted[index] { view = existing }
             else {
-                view = TranscriptLineView(row: row, fontSize: fontSize, scale: max(2, traitCollection.displayScale))
+                view = TranscriptLineView(row: row, fontSize: fontSize)
                 let target = sentences.indices.contains(row.sentence) ? sentences[row.sentence].startMs : 0
                 view.seekAction = { [weak self] in self?.inputs?.onSeek(target) }
                 mounted[index] = view; canvas.addSubview(view)
@@ -366,10 +366,8 @@ final class ContinuousTranscriptScrollView: UIScrollView, UIScrollViewDelegate {
         let attenuation = frequency * dampingRatio
         let oscillation = frequency * sqrt(1 - dampingRatio * dampingRatio)
         let baseDuration = log(hypot(1, attenuation / oscillation) / 0.005) / attenuation
-        let visible = rows.indices.filter {
-            rows[$0].frame.intersects(CGRect(x: 0, y: min(origin, destination), width: bounds.width,
-                                           height: bounds.height + abs(destination - origin)))
-        }
+        let visible = Array(Set(visibleRows(in: CGRect(x: 0, y: origin, width: bounds.width, height: bounds.height)))
+            .union(visibleRows(in: CGRect(x: 0, y: destination, width: bounds.width, height: bounds.height)))).sorted()
         let ordered = origin < destination ? visible : Array(visible.reversed())
         let delayStep = origin < destination ? 0.05 : 0.025
         let cascades = abs(destination - origin) < visibleHeight * 0.75
@@ -406,7 +404,8 @@ final class ContinuousTranscriptScrollView: UIScrollView, UIScrollViewDelegate {
         let point = gesture.location(in: canvas)
         guard let (index, view) = mounted.first(where: { $0.value.frame.contains(point) }) else { inputs?.onBlankTap(); return }
         let row = rows[index]
-        let location = CTLineGetStringIndexForPosition(row.line, gesture.location(in: view))
+        let location = CTLineGetStringIndexForPosition(row.line,
+            CGPoint(x: gesture.location(in: view).x - 8, y: gesture.location(in: view).y - 8))
         guard location != kCFNotFound,
               let sentence = sentenceRanges.firstIndex(where: { NSLocationInRange(location, $0) }) else { inputs?.onBlankTap(); return }
         browsing = false; resumeFollow?.cancel(); needsFollow = true
