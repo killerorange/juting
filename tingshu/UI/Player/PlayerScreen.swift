@@ -414,7 +414,7 @@ struct PlayerScreen: View {
             : distance < 0 ? 0.30
             : max(0.30, 0.58 - Double(abs(distance)) * 0.055)
         return Button { pm.seek(to: line.startMs) } label: {
-            Text(line.text)
+            karaokeText(line: line, isCurrent: isCurrent, pm: pm)
                 .font(.system(size: 26, weight: .bold))
                 .foregroundStyle(.white)
                 .multilineTextAlignment(.leading)
@@ -430,6 +430,28 @@ struct PlayerScreen: View {
         .buttonStyle(.plain)
         .id(line.id)
         .accessibilityIdentifier("transcript_sentence_\(line.id)")
+    }
+
+    /// 卡拉OK逐字高亮（参照喜马拉雅文稿与 AMLL/MeloX 逐字歌词思路；
+    /// AMLL TTML 数据 CC0、MeloX GPL-3.0 与本仓 AGPL 兼容，实现本地重写）：
+    /// 当前段按句时间戳内插已读字数，已读暖粉、未读白，整段完整折行。
+    private func karaokeText(line: TranscriptSentence, isCurrent: Bool,
+                             pm: PlaybackManager) -> Text {
+        guard isCurrent, line.endMs > line.startMs else {
+            return Text(line.text)
+        }
+        let progress = min(1, max(0, Double(pm.currentPositionMs - line.startMs)
+                                   / Double(line.endMs - line.startMs)))
+        let chars = Array(line.text)
+        let readCount = Int((Double(chars.count) * progress).rounded())
+        var attributed = AttributedString()
+        for (idx, ch) in chars.enumerated() {
+            var piece = AttributedString(String(ch))
+            piece.foregroundColor = idx < readCount
+                ? Color(red: 1.0, green: 0.62, blue: 0.62) : .white
+            attributed += piece
+        }
+        return Text(attributed)
     }
 
     /// 长句按标点细切分显示：每片不超过约 18 字，时间按字数在原句
