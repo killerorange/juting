@@ -18,6 +18,8 @@ struct ContentView: View {
     @State private var miniPlayerHiddenForSelection = false
     @Environment(\.appContainer) private var container
     @State private var didRestoreOnLaunch = false
+    @State private var showStorageRecovery = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack {
@@ -66,6 +68,10 @@ struct ContentView: View {
         }
         .environment(\.openPlayer, { showPlayer = true })
         .environment(\.setMiniPlayerHidden, { miniPlayerHiddenForSelection = $0 })
+        .transaction { if reduceMotion { $0.animation = nil } }
+        .alert("数据恢复提示", isPresented: $showStorageRecovery) {
+            Button("知道了", role: .cancel) {}
+        } message: { Text(container?.storageRecoveryMessage ?? "") }
         .onOpenURL { url in
             guard let action = HomeShortcuts.action(for: url) else { return }
             NotificationCenter.default.post(
@@ -86,6 +92,7 @@ struct ContentView: View {
             // Let the shelf shell mount before optional restore/prewarm work.
             await Task.yield()
             guard !Task.isCancelled else { return }
+            showStorageRecovery = container?.storageRecoveryMessage != nil
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
                let container {
                 container.appIconStore.restore()
@@ -109,6 +116,7 @@ struct ContentView: View {
     private func restoreLastSession() async {
         guard let container else { return }
         let ctx = container.modelContainer.mainContext
+        try? PlaybackCheckpoint.restore(into: ctx)
         var descriptor = FetchDescriptor<HistoryModel>(
             predicate: HistoryModel.visibleHistory,
             sortBy: [SortDescriptor(\.updatedAt, order: .reverse)])
@@ -161,7 +169,9 @@ struct ContentView: View {
             )
         case .singleChapter(let chapter):
             let key = PlayUri.build(src: latest.src, albumId: latest.albumId, chapterIdx: latest.chapterIdx)
-            guard ChapterAudioCache.shared.cachedFileURL(forKey: key) != nil else { return }
+            let downloaded = ChapterDownloadManager.localFileURL(
+                src: latest.src, albumId: latest.albumId, chapterIdx: latest.chapterIdx)
+            guard downloaded != nil || ChapterAudioCache.shared.cachedFileURL(forKey: key) != nil else { return }
             container.playbackManager.prepareQueue(
                 album: album, chapters: [chapter],
                 start: .arrayPosition(0), startPosMs: ListeningLibrary.resume(latest.positionMs, since: latest.updatedAt),
