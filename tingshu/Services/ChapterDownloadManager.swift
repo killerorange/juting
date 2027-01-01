@@ -7,7 +7,8 @@ enum AutoDownloadSettings {
     static let countKey = "auto_download_count"
     static let allowedCounts = [5, 10, 20]
 
-    static var isEnabled: Bool { UserDefaults.standard.bool(forKey: enabledKey) }
+    // fix5: legacy batch auto-download is retired. Keep keys for backup decoding.
+    static var isEnabled: Bool { false }
     static var count: Int {
         let stored = UserDefaults.standard.integer(forKey: countKey)
         return allowedCounts.contains(stored) ? stored : 5
@@ -121,6 +122,30 @@ final class ChapterDownloadManager {
         }
     }
 
+    /// The transcript coordinator owns only current/next exceptions. Revoking one
+    /// never deletes the user's download record or a completed audio file.
+    func retainTranscriptBypasses(keys: Set<String>) {
+        for key in gateBypassIds.subtracting(keys) { revokeTranscriptBypass(key: key) }
+    }
+
+    func revokeTranscriptBypass(key: String) {
+        guard gateBypassIds.remove(key) != nil else { return }
+        if activeId == key, playbackGateClosed { activeTask?.suspend() }
+        if bypassId == key {
+            bypassTask?.cancel()
+            bypassTask = nil
+            bypassId = nil
+            bypassToken = nil
+            delegate?.invalidate(id: key)
+            if let index = records.firstIndex(where: { $0.id == key }), records[index].state == .downloading {
+                records[index].state = .pending
+                records[index].progress = 0
+            }
+            saveRecords()
+        }
+        processNext()
+    }
+
     func configure(repository: PlaybackRepository) {
         self.repository = repository
         processNext() // 重启后恢复上次未完成的队列
@@ -149,6 +174,12 @@ final class ChapterDownloadManager {
                  priority: Bool = false, gateBypass: Bool = false) {
         let id = Self.key(src: album.source, albumId: album.albumId, chapterIdx: chapter.index)
         if gateBypass { gateBypassIds.insert(id) }
+        if gateBypass, activeId == id {
+            // It may already occupy the ordinary lane, suspended by online playback.
+            // Promote that same task; do not create a duplicate download or wait forever.
+            activeTask?.priority = URLSessionTask.lowPriority
+            activeTask?.resume()
+        }
         if let i = records.firstIndex(where: { $0.id == id }) {
             guard records[i].state == .failed else {
                 if priority { moveToPendingFront(id: id) }
@@ -348,7 +379,7 @@ final class ChapterDownloadManager {
                     ? (bypassId == record.id && bypassToken == token)
                     : (activeId == record.id && activeToken == token)
                 guard slotMatches,
-                      isBypass || !playbackGateClosed else {
+                      isBypass || !playbackGateClosed || gateBypassIds.contains(record.id) else {
                     // 已被删除/重下/在线播放闸门关闭：退回排队等闸门开。
                     if slotMatches, !isBypass,
                        let j = records.firstIndex(where: { $0.id == record.id }),
@@ -362,6 +393,9 @@ final class ChapterDownloadManager {
                     return
                 }
                 let task = session.downloadTask(with: url)
+                if isBypass || gateBypassIds.contains(record.id) {
+                    task.priority = URLSessionTask.lowPriority
+                }
                 if isBypass {
                     // 低优先级：播放流优先占带宽，文稿下载慢慢下不抢流。
                     task.priority = URLSessionTask.lowPriority
