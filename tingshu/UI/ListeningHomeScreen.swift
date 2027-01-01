@@ -1,12 +1,13 @@
 import SwiftUI
 
 /// 听书页（v1.3.0）：底栏「听书 / 设置」+ 右侧搜索圆圈，听书页大标题
-/// 「听书」，下分段胶囊「书架 | 发现」切换（胶囊浅蓝底蓝字，橘家白蓝基调），
+/// 「听书」，下方原生 segmented「书架 | 发现」切换（照 Coda SearchTabPicker），
 /// 书架网格/发现内容原样搬入分段、两段保活不丢状态。
 /// 右上「…」菜单收下载/听书历史/书架管理（设置页不再重复这些入口）。
 struct ListeningHomeScreen: View {
     let onOpenPlayer: () -> Void
     @State private var segment = 0
+    @State private var hasOpenedDiscover = false
 
     var body: some View {
         NavigationStack {
@@ -20,6 +21,7 @@ struct ListeningHomeScreen: View {
                         .opacity(segment == 0 ? 1 : 0)
                         .allowsHitTesting(segment == 0)
                         .accessibilityHidden(segment != 0)
+                    if segment == 1 || hasOpenedDiscover {
                     DiscoverScreen(
                         mode: .discover, embedded: true,
                         onOpenAlbum: { _ in },
@@ -27,8 +29,12 @@ struct ListeningHomeScreen: View {
                         .opacity(segment == 1 ? 1 : 0)
                         .allowsHitTesting(segment == 1)
                         .accessibilityHidden(segment != 1)
+                    }
                 }
-                .animation(.easeInOut(duration: 0.22), value: segment)
+                .modifier(CodaContentCrossfade(value: segment))
+                .onChange(of: segment) { _, value in
+                    if value == 1 { hasOpenedDiscover = true }
+                }
             }
             .navigationTitle("听书")
             .tabTitleDisplayMode()
@@ -60,37 +66,14 @@ struct ListeningHomeScreen: View {
         }
     }
 
-    /// 分段胶囊：选中浅蓝底蓝字，未选透明灰字（照概念图、贴橘家白蓝）。
+    /// Coda segmented picker; section content uses its standard crossfade.
     private var segmentCapsule: some View {
-        HStack(spacing: 4) {
-            segmentButton("书架", index: 0, identifier: "segment_shelf")
-            segmentButton("发现", index: 1, identifier: "segment_discover")
+        // Coda SearchTabPicker: native segmented selection, no stacked glass.
+        Picker("听书内容", selection: $segment) {
+            Text("书架").tag(0).accessibilityIdentifier("segment_shelf")
+            Text("发现").tag(1).accessibilityIdentifier("segment_discover")
         }
-        .padding(4)
-        .background(Color.primary.opacity(0.06), in: Capsule())
-        .glassCapsule()
-    }
-
-    private func segmentButton(_ title: String, index: Int,
-                               identifier: String) -> some View {
-        Button {
-            segment = index
-        } label: {
-            Text(title)
-                .font(.subheadline.weight(segment == index ? .semibold : .regular))
-                .foregroundStyle(segment == index
-                                 ? Color.accentColor : Color.secondary)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 7)
-                .background(
-                    segment == index
-                        ? Color.accentColor.opacity(0.16) : Color.clear,
-                    in: Capsule())
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(title)
-        .accessibilityIdentifier(identifier)
-        .accessibilityAddTraits(segment == index ? .isSelected : [])
+        .pickerStyle(.segmented)
+        .accessibilityIdentifier("listening_segment")
     }
 }
