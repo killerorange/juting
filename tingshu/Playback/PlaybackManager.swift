@@ -1365,6 +1365,16 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
     /// 装载内部会 `recordHistory(force: true)` 落一条起播记录——若照写，打开一次详情页
     /// 就会把本书 `updatedAt` 顶成「现在」，覆盖用户上次真实收听的位置，
     /// 下次打开会定位到本次装载点而非上次收听点。故定位装载走 silent。
+    /// 启动恢复种子：目录拉取前先填迷你条展示字段，进入 App 即显示，
+    /// 不等网络恢复完成才浮现。prepareQueue 随后无缝接管队列。
+    func seedRestoredMiniPlayer(album: Album, chapterTitle: String) {
+        guard currentAlbum == nil else { return }
+        currentAlbum = album
+        currentAlbumTitle = album.title
+        coverUrl = album.coverUrl
+        currentChapterTitle = chapterTitle
+    }
+
     func prepareQueue(album: Album, chapters: [Chapter], start: ChapterStart,
                       startPosMs: Int64 = 0, silentWrite: Bool = false) {
         // 切书前先按旧书结算未落盘时长，避免丢账或记到新书头上。
