@@ -1,283 +1,475 @@
+// Coda AppleMusicLyricsColumn / KaraokeGlyphRenderer typography, spring and wipe
+// constants. Continuous paragraph layout is the requested Juting adaptation.
+import CoreText
 import QuartzCore
 import SwiftUI
 import UIKit
 
-/// 单个连续正文，不为句子另起大字行；时间和点击范围仍按原句保存。
 struct ContinuousTranscriptView: UIViewRepresentable {
     let sentences: [TranscriptSentence]
     let positionMs: Int64
     let playing: Bool
+    let presented: Bool
+    let controlsVisible: Bool
     let bottomOverlayHeight: CGFloat
+    let reduceMotion: Bool
     let position: () -> Double
     let onSeek: (Int64) -> Void
     let onBlankTap: () -> Void
+    let onControlsVisibilityChange: (Bool) -> Void
 
-    func makeUIView(context: Context) -> ContinuousTranscriptTextView {
-        ContinuousTranscriptTextView()
+    func makeUIView(context: Context) -> ContinuousTranscriptScrollView { ContinuousTranscriptScrollView() }
+    func updateUIView(_ view: ContinuousTranscriptScrollView, context: Context) {
+        view.update(self)
     }
+    static func dismantleUIView(_ view: ContinuousTranscriptScrollView, coordinator: ()) { view.stop() }
+}
 
-    func updateUIView(_ view: ContinuousTranscriptTextView, context: Context) {
-        view.update(sentences: sentences, positionMs: positionMs, playing: playing,
-                    overlayHeight: bottomOverlayHeight, position: position,
-                    onSeek: onSeek, onBlankTap: onBlankTap)
+private struct TranscriptGlyph: Equatable {
+    let range: NSRange
+    let time: TranscriptCharacterTiming
+}
+private struct TranscriptVisualLine {
+    let range: NSRange
+    let text: String
+    let line: CTLine
+    let frame: CGRect
+    let baseline: CGFloat
+    let glyphs: [TranscriptGlyph]
+    let sentence: Int
+}
+
+/// Cached white glyph image: display ticks only repaint a changing wipe.
+/// Other visual rows move through compositor transforms without retypesetting.
+private final class TranscriptLineView: UIView {
+    private let row: TranscriptVisualLine
+    private let image: UIImage
+    private let fontSize: CGFloat
+    private var time = -Double.greatestFiniteMagnitude
+    private var signature: [Int] = []
+    var seekAction: (() -> Void)?
+    private static let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceGray(),
+        colors: [CGColor(gray: 1, alpha: 1), CGColor(gray: 1, alpha: 0)] as CFArray, locations: [0, 1])!
+
+    init(row: TranscriptVisualLine, fontSize: CGFloat, scale: CGFloat) {
+        self.row = row
+        self.fontSize = fontSize
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        image = UIGraphicsImageRenderer(size: row.frame.size, format: format).image { renderer in
+            let context = renderer.cgContext
+            context.textMatrix = .identity
+            context.translateBy(x: 0, y: row.frame.height)
+            context.scaleBy(x: 1, y: -1)
+            context.textPosition = CGPoint(x: 0, y: row.frame.height - row.baseline)
+            CTLineDraw(row.line, context)
+        }
+        super.init(frame: row.frame)
+        isOpaque = false
+        backgroundColor = .clear
+        contentMode = .topLeft
+        layer.drawsAsynchronously = true
+        isAccessibilityElement = true
+        accessibilityLabel = row.text
+        accessibilityTraits = .button
+        accessibilityHint = "跳转到这句文稿"
     }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+    override func accessibilityActivate() -> Bool { seekAction?(); return true }
 
-    static func dismantleUIView(_ view: ContinuousTranscriptTextView, coordinator: ()) {
-        view.stop()
+    func update(time: Double) {
+        let next = row.glyphs.map { Int((Self.reveal(time, $0.time) * 1024).rounded()) }
+        guard next != signature else { return }
+        signature = next
+        self.time = time
+        setNeedsDisplay()
+    }
+    // Coda LyricHighlightRevealProgress.smootherStep (regular spoken glyphs).
+    private static func reveal(_ time: Double, _ timing: TranscriptCharacterTiming) -> Double {
+        let p = min(1, max(0, (time - Double(timing.startMs)) / Double(max(1, timing.endMs - timing.startMs))))
+        return p * p * p * (p * (p * 6 - 15) + 10)
+    }
+    override func draw(_ rect: CGRect) {
+        guard let context = UIGraphicsGetCurrentContext() else { return }
+        image.draw(in: bounds, blendMode: .normal, alpha: 0.28) // Coda unsung ink
+        for glyph in row.glyphs {
+            let progress = Self.reveal(time, glyph.time)
+            guard progress > 0 else { continue }
+            let start = CTLineGetOffsetForStringIndex(row.line, glyph.range.location, nil)
+            let end = CTLineGetOffsetForStringIndex(row.line, NSMaxRange(glyph.range), nil)
+            let box = CGRect(x: min(start, end), y: 0, width: abs(end - start), height: bounds.height)
+            guard box.width > 0 else { continue }
+            context.saveGState()
+            context.clip(to: box)
+            if progress >= 1 { image.draw(in: bounds) }
+            else {
+                context.beginTransparencyLayer(in: box, auxiliaryInfo: nil)
+                image.draw(in: bounds)
+                context.setBlendMode(.destinationIn)
+                let feather = min(box.width * 0.45, fontSize * 0.22)
+                let front = box.minX - feather + (box.width + 2 * feather) * progress
+                context.drawLinearGradient(Self.gradient,
+                    start: CGPoint(x: front - feather, y: 0), end: CGPoint(x: front + feather, y: 0),
+                    options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+                context.endTransparencyLayer()
+            }
+            context.restoreGState()
+        }
     }
 }
 
-final class ContinuousTranscriptTextView: UITextView, UITextViewDelegate {
-    private struct SentenceRange {
-        let range: NSRange
-        let startMs: Int64
-    }
-    private struct CharacterRange {
-        let range: NSRange
-        let time: TranscriptCharacterTiming
-    }
+final class ContinuousTranscriptScrollView: UIScrollView, UIScrollViewDelegate {
     private final class Clock: NSObject {
-        weak var view: ContinuousTranscriptTextView?
+        weak var view: ContinuousTranscriptScrollView?
         @objc func tick() { view?.refresh() }
     }
-
-    private var sentences: [TranscriptSentence] = []
-    private var sentenceRanges: [SentenceRange] = []
-    private var characters: [CharacterRange] = []
-    private var sampledPositionMs: Int64 = 0
-    private var playing = false
-    private var overlayHeight: CGFloat = 0
-    private var position: (() -> Double)?
-    private var seek: ((Int64) -> Void)?
-    private var blankTap: (() -> Void)?
-    private var link: CADisplayLink?
+    private struct Movement {
+        let origin: CGFloat
+        let destination: CGFloat
+        let lags: [Int: CGFloat]
+        let carried: [Int: CGFloat]
+        func correction(_ row: Int, offset: CGFloat) -> CGFloat {
+            guard let lag = lags[row], origin != destination else { return 0 }
+            let distance = origin - destination
+            let p = min(1, max(0, (origin - offset) / distance))
+            guard p > 0 else { return carried[row] ?? 0 }
+            guard p < 1 else { return 0 }
+            let rowP = p * p / (p + lag * (1 - p)) // Coda LyricScrollMovement.offset
+            // Coda geometry stores -contentOffset; UIKit stores +contentOffset.
+            return -distance * (p - rowP) + (carried[row] ?? 0) * (1 - rowP)
+        }
+    }
+    private let canvas = UIView()
     private let clock = Clock()
-    private var front = -1
-    private var frontOpacity = -1.0
-    private var followedSentence: Int?
+    private var link: CADisplayLink?
+    private var inputs: ContinuousTranscriptView?
+    private var sentences: [TranscriptSentence] = []
+    private var sentenceRanges: [NSRange] = []
+    private var glyphs: [TranscriptGlyph] = []
+    private var rows: [TranscriptVisualLine] = []
+    private var mounted: [Int: TranscriptLineView] = [:]
+    private var fontSize: CGFloat = 36
+    private var layoutWidth: CGFloat = 0
+    private var layoutDirty = true
+    private var needsFollow = true
+    private var followedLine: Int?
     private var browsing = false
     private var resumeFollow: DispatchWorkItem?
-    private var lastSize = CGSize.zero
-    private var needsFollow = true
+    private var animator: UIViewPropertyAnimator?
+    private var movement: Movement?
     private var refreshing = false
+    private var lastOffset: CGFloat = 0
+    private var downwardDistance: CGFloat = 0
+    private var controlsVisible = true
+    private var lastActiveSentence: Int?
+    private var lastBrowsing = false
+    private var trackingHeight: CGFloat = 0
 
     init() {
-        // 显式使用 TextKit 1 的 UTF-16 range / glyph 几何，避免不同系统排版后端切换。
-        let storage = NSTextStorage()
-        let manager = NSLayoutManager()
-        storage.addLayoutManager(manager)
-        let container = NSTextContainer(size: CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
-        container.widthTracksTextView = true
-        container.heightTracksTextView = false
-        manager.addTextContainer(container)
-        super.init(frame: .zero, textContainer: container)
+        super.init(frame: .zero)
         backgroundColor = .clear
-        isEditable = false
-        isSelectable = false
-        isScrollEnabled = true
+        canvas.backgroundColor = .clear
+        addSubview(canvas)
+        delegate = self
         showsVerticalScrollIndicator = false
         contentInsetAdjustmentBehavior = .never
-        textContainer.lineFragmentPadding = 0
-        delegate = self
+        alwaysBounceVertical = true
         accessibilityIdentifier = "transcript_continuous_text"
         addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped(_:))))
+        panGestureRecognizer.addTarget(self, action: #selector(panned(_:)))
         clock.view = self
         let displayLink = CADisplayLink(target: clock, selector: #selector(Clock.tick))
-        displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
+        displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
         displayLink.add(to: .main, forMode: .common)
         displayLink.isPaused = true
         link = displayLink
+        NotificationCenter.default.addObserver(self, selector: #selector(suspendRendering),
+            name: UIApplication.didEnterBackgroundNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(resumeRendering),
+            name: UIApplication.didBecomeActiveNotification, object: nil)
     }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-    func update(sentences: [TranscriptSentence], positionMs: Int64, playing: Bool,
-                overlayHeight: CGFloat, position: @escaping () -> Double,
-                onSeek: @escaping (Int64) -> Void, onBlankTap: @escaping () -> Void) {
-        self.position = position
-        self.seek = onSeek
-        self.blankTap = onBlankTap
-        sampledPositionMs = positionMs
-        self.playing = playing
-        if self.overlayHeight != overlayHeight {
-            self.overlayHeight = overlayHeight
-            needsFollow = true
-            setNeedsLayout()
+    func update(_ inputs: ContinuousTranscriptView) {
+        let old = self.inputs
+        self.inputs = inputs
+        controlsVisible = inputs.controlsVisible
+        if old?.bottomOverlayHeight != inputs.bottomOverlayHeight {
+            needsFollow = true; setNeedsLayout()
         }
-        if self.sentences != sentences {
-            self.sentences = sentences
-            rebuildText()
+        if sentences != inputs.sentences {
+            sentences = inputs.sentences; layoutDirty = true; setNeedsLayout()
         }
-        link?.isPaused = !playing || window == nil
-        refresh()
+        if inputs.reduceMotion, animator != nil { cancelMovement(keepCorrections: false) }
+        updateClock(); refresh()
     }
-
-    private func rebuildText() {
-        let font = UIFontMetrics(forTextStyle: .body).scaledFont(for: .systemFont(ofSize: 20))
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = 7
-        paragraph.paragraphSpacing = 0
-        let text = NSMutableAttributedString(string: "")
-        sentenceRanges = []
-        characters = []
-        for sentence in sentences {
-            let start = text.length
-            let times = TranscriptLogic.timings(for: sentence)
-            for (character, time) in zip(sentence.text, times) {
-                let part = String(character)
-                let range = NSRange(location: text.length, length: part.utf16.count)
-                text.append(NSAttributedString(string: part))
-                characters.append(CharacterRange(range: range, time: time))
-            }
-            sentenceRanges.append(SentenceRange(
-                range: NSRange(location: start, length: text.length - start), startMs: sentence.startMs))
-        }
-        text.addAttributes([.font: font, .paragraphStyle: paragraph,
-                            .foregroundColor: UIColor.white.withAlphaComponent(0.35)],
-                           range: NSRange(location: 0, length: text.length))
-        textStorage.setAttributedString(text)
-        front = -1
-        frontOpacity = -1
-        needsFollow = true
-        setNeedsLayout()
-    }
-
-    private var visibleHeight: CGFloat { max(44, bounds.height - overlayHeight) }
+    private var visibleHeight: CGFloat { max(44, bounds.height - (inputs?.bottomOverlayHeight ?? 0)) }
 
     override func layoutSubviews() {
-        let insets = UIEdgeInsets(top: visibleHeight * 0.36, left: 0,
-                                 bottom: max(0, bounds.height - visibleHeight * 0.36), right: 0)
-        if textContainerInset != insets { textContainerInset = insets }
         super.layoutSubviews()
-        if lastSize != bounds.size { lastSize = bounds.size; needsFollow = true }
+        guard bounds.width > 0 else { return }
+        if layoutDirty || layoutWidth != bounds.width { rebuildLayout() }
+        let height = (rows.last?.frame.maxY ?? 0) + bounds.height - visibleHeight * 0.36
+        let size = CGSize(width: bounds.width, height: max(bounds.height, height))
+        if contentSize != size { contentSize = size; needsFollow = true }
+        canvas.frame = CGRect(origin: .zero, size: size)
         refresh()
     }
-
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        link?.isPaused = !playing || window == nil
-    }
-
-    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
-        super.traitCollectionDidChange(previousTraitCollection)
-        if previousTraitCollection?.preferredContentSizeCategory != traitCollection.preferredContentSizeCategory {
-            rebuildText()
+    private func rebuildLayout() {
+        let previousRows = rows
+        let sameWidth = layoutWidth == bounds.width
+        layoutDirty = true
+        cancelMovement(keepCorrections: sameWidth)
+        layoutWidth = bounds.width; layoutDirty = false
+        fontSize = min(48, max(36, 36 + (bounds.width - 600) * 0.035)).rounded()
+        let font = UIFont.systemFont(ofSize: fontSize, weight: .bold)
+        let text = NSMutableAttributedString(string: "")
+        glyphs.removeAll(keepingCapacity: true); sentenceRanges.removeAll(keepingCapacity: true)
+        for sentence in sentences {
+            let start = text.length
+            for (character, timing) in zip(sentence.text, TranscriptLogic.timings(for: sentence)) {
+                let part = String(character)
+                glyphs.append(TranscriptGlyph(range: NSRange(location: text.length, length: part.utf16.count), time: timing))
+                text.append(NSAttributedString(string: part))
+            }
+            sentenceRanges.append(NSRange(location: start, length: text.length - start))
         }
-    }
-
-    private func refresh() {
-        // TextKit layout / setContentOffset may synchronously reenter layoutSubviews.
-        guard !refreshing else { return }
-        refreshing = true
-        defer { refreshing = false }
-        let time = playing ? (position?() ?? Double(sampledPositionMs)) : Double(sampledPositionMs)
-        guard time.isFinite else { return }
-        updateFill(at: time)
-        let index = TranscriptLogic.sentenceIndex(atMs: Int64(max(0, time)), sentences: sentences)
-        if !browsing, index != followedSentence || needsFollow {
-            follow(index ?? (sentences.isEmpty ? nil : 0), animated: followedSentence != nil)
+        text.addAttributes([.font: font, .foregroundColor: UIColor.white], range: NSRange(location: 0, length: text.length))
+        let typesetter = CTTypesetterCreateWithAttributedString(text as CFAttributedString)
+        let string = text.string as NSString
+        var offset = 0, glyphIndex = 0, sentenceIndex = 0
+        // Coda pads the full viewport. Overlay visibility must never rebase
+        // existing text when a partial-recognition update appends more rows.
+        var y = bounds.height * 0.36
+        var nextRows: [TranscriptVisualLine] = []
+        while offset < text.length {
+            let length = CTTypesetterSuggestLineBreak(typesetter, offset, Double(bounds.width))
+            guard length > 0 else { break }
+            let range = NSRange(location: offset, length: length)
+            let line = CTTypesetterCreateLine(typesetter, CFRange(location: offset, length: length))
+            var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
+            _ = CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
+            let height = ceil(max(font.lineHeight, ascent + descent + leading))
+            let startGlyph = glyphIndex
+            while glyphIndex < glyphs.count && glyphs[glyphIndex].range.location < NSMaxRange(range) { glyphIndex += 1 }
+            while sentenceIndex + 1 < sentenceRanges.count && NSMaxRange(sentenceRanges[sentenceIndex]) <= offset { sentenceIndex += 1 }
+            nextRows.append(TranscriptVisualLine(range: range, text: string.substring(with: range), line: line,
+                frame: CGRect(x: 0, y: y, width: bounds.width, height: height), baseline: ceil(ascent),
+                glyphs: Array(glyphs[startGlyph..<glyphIndex]), sentence: sentenceIndex))
+            offset += length
+            y += height + 25 * fontSize / 36 // Coda visual line spacing; no sentence breaks inserted
         }
+        // Partial recognition appends preserve every unchanged cached visual row.
+        for (index, view) in Array(mounted) {
+            let unchanged = sameWidth && previousRows.indices.contains(index) && nextRows.indices.contains(index)
+                && previousRows[index].range == nextRows[index].range
+                && previousRows[index].glyphs == nextRows[index].glyphs
+                && previousRows[index].text == nextRows[index].text
+                && previousRows[index].sentence == nextRows[index].sentence
+                && previousRows[index].frame == nextRows[index].frame
+            if !unchanged { view.removeFromSuperview(); mounted[index] = nil }
+        }
+        rows = nextRows; needsFollow = true
     }
-
-    private func updateFill(at time: Double) {
-        var lo = 0
-        var hi = characters.count
+    private func activeLine(at time: Double) -> Int? {
+        guard !rows.isEmpty else { return nil }
+        var lo = 0, hi = glyphs.count
         while lo < hi {
             let mid = (lo + hi) / 2
-            if Double(characters[mid].time.startMs) <= time { lo = mid + 1 } else { hi = mid }
+            if Double(glyphs[mid].time.startMs) <= time { lo = mid + 1 } else { hi = mid }
         }
-        let next = lo - 1
-        guard next >= 0 else {
-            if front >= 0 {
-                textStorage.addAttribute(.foregroundColor, value: UIColor.white.withAlphaComponent(0.35),
-                                         range: NSRange(location: 0, length: NSMaxRange(characters[front].range)))
+        guard lo > 0 else { return 0 }
+        let location = glyphs[lo - 1].range.location
+        lo = 0; hi = rows.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if NSMaxRange(rows[mid].range) <= location { lo = mid + 1 } else { hi = mid }
+        }
+        return min(lo, rows.count - 1)
+    }
+    private func refresh() {
+        guard !refreshing, !layoutDirty, bounds.width > 0, let inputs, inputs.presented else { return }
+        refreshing = true
+        defer { refreshing = false }
+        let time = inputs.playing ? inputs.position() : Double(inputs.positionMs)
+        guard time.isFinite else { return }
+        if !browsing, let line = activeLine(at: time), line != followedLine || needsFollow { follow(line) }
+        let offset = animator == nil ? contentOffset.y : (layer.presentation()?.bounds.origin.y ?? contentOffset.y)
+        var viewport = CGRect(x: 0, y: offset, width: bounds.width, height: bounds.height)
+        if let movement {
+            viewport = viewport.union(CGRect(x: 0, y: movement.destination, width: bounds.width, height: bounds.height))
+        }
+        let active = TranscriptLogic.sentenceIndex(atMs: Int64(max(0, time)), sentences: sentences)
+        let styleChanged = active != lastActiveSentence || browsing != lastBrowsing
+        for (index, view) in Array(mounted) where !rows[index].frame.intersects(viewport) {
+            view.removeFromSuperview(); mounted[index] = nil
+        }
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        var previousBottom = -CGFloat.greatestFiniteMagnitude
+        for index in rows.indices where rows[index].frame.intersects(viewport) {
+            let row = rows[index]
+            let isNew = mounted[index] == nil
+            let view: TranscriptLineView
+            if let existing = mounted[index] { view = existing }
+            else {
+                view = TranscriptLineView(row: row, fontSize: fontSize, scale: max(2, traitCollection.displayScale))
+                let target = sentences.indices.contains(row.sentence) ? sentences[row.sentence].startMs : 0
+                view.seekAction = { [weak self] in self?.inputs?.onSeek(target) }
+                mounted[index] = view; canvas.addSubview(view)
             }
-            front = -1
-            frontOpacity = -1
+            let correction = movement?.correction(index, offset: offset) ?? 0
+            let y = max(row.frame.minY + correction, previousBottom) // no overlapping visual-line boxes
+            previousBottom = y + row.frame.height
+            view.transform = CGAffineTransform(translationX: 0, y: y - row.frame.minY)
+            view.update(time: time)
+            if isNew || styleChanged {
+                let containsActive = active.map { sentenceRanges.indices.contains($0)
+                    && NSIntersectionRange(row.range, sentenceRanges[$0]).length > 0 } ?? false
+                let distance = containsActive ? 0 : row.sentence - (active ?? 0)
+                let opacity: Float = distance == 0 ? 1 : browsing ? 0.72
+                    : distance < 0 ? 0.30 : Float(max(0.30, 0.58 - Double(abs(distance)) * 0.055))
+                if !isNew && !inputs.reduceMotion {
+                    let animation = CASpringAnimation(keyPath: "opacity")
+                    animation.mass = 1; animation.stiffness = 100; animation.damping = 18
+                    animation.fromValue = view.layer.presentation()?.opacity ?? view.layer.opacity
+                    animation.toValue = opacity; animation.duration = animation.settlingDuration
+                    view.layer.add(animation, forKey: "lyricBrightness")
+                }
+                view.layer.opacity = opacity
+            }
+        }
+        CATransaction.commit()
+        lastActiveSentence = active; lastBrowsing = browsing
+    }
+    private func follow(_ index: Int) {
+        let initial = followedLine == nil, previous = followedLine
+        let origin = cancelMovement(keepCorrections: true)
+        followedLine = index; needsFollow = false
+        let target = rows[index].frame
+        let destination = min(max(0, target.minY - (visibleHeight - target.height) * 0.36), max(0, contentSize.height - bounds.height))
+        guard !initial, inputs?.reduceMotion != true, abs(destination - origin) >= 1 else {
+            for view in mounted.values { view.transform = .identity }
+            setContentOffset(CGPoint(x: 0, y: destination), animated: false)
             return
         }
-        let alpha = TranscriptLogic.characterOpacity(atMs: time, timing: characters[next].time)
-        guard next != front || abs(alpha - frontOpacity) > 0.005 else { return }
-        textStorage.beginEditing()
-        if next > front {
-            let start = front >= 0 ? characters[front].range.location : 0
-            let end = characters[next].range.location
-            if end > start {
-                textStorage.addAttribute(.foregroundColor, value: UIColor.white,
-                                         range: NSRange(location: start, length: end - start))
+        // Coda LyricScrollSpring.lineChange and timedWord; mass=1.
+        var frequency = 10.0, dampingRatio = 0.9
+        if let previous, rows.indices.contains(previous), rows[previous].sentence != rows[index].sentence {
+            let a = rows[previous].sentence, b = rows[index].sentence
+            if sentences.indices.contains(a), sentences.indices.contains(b),
+               sentences[a].characterTimings != nil, sentences[b].characterTimings != nil {
+                let gap = Double(sentences[b].startMs - sentences[a].endMs) / 1000
+                let p = min(1, max(0, (gap - 0.20) / 0.55))
+                frequency = 2 * .pi / (0.48 + p * 0.27); dampingRatio = 0.90 - p * 0.12
             }
-        } else if next < front {
-            let start = characters[next].range.location
-            let end = NSMaxRange(characters[front].range)
-            textStorage.addAttribute(.foregroundColor, value: UIColor.white.withAlphaComponent(0.35),
-                                     range: NSRange(location: start, length: end - start))
         }
-        textStorage.addAttribute(.foregroundColor, value: UIColor.white.withAlphaComponent(alpha),
-                                 range: characters[next].range)
-        textStorage.endEditing()
-        front = next
-        frontOpacity = alpha
+        let attenuation = frequency * dampingRatio
+        let oscillation = frequency * sqrt(1 - dampingRatio * dampingRatio)
+        let baseDuration = log(hypot(1, attenuation / oscillation) / 0.005) / attenuation
+        let visible = rows.indices.filter {
+            rows[$0].frame.intersects(CGRect(x: 0, y: min(origin, destination), width: bounds.width,
+                                           height: bounds.height + abs(destination - origin)))
+        }
+        let ordered = origin < destination ? visible : Array(visible.reversed())
+        let delayStep = origin < destination ? 0.05 : 0.025
+        let cascades = abs(destination - origin) < visibleHeight * 0.75
+        var lags: [Int: CGFloat] = [:], carried: [Int: CGFloat] = [:]
+        for (order, row) in ordered.enumerated() {
+            lags[row] = cascades ? min(Double(max(order - 1, 0)) * delayStep / baseDuration, 0.8) : 0
+            carried[row] = mounted[row]?.transform.ty ?? 0
+        }
+        let duration = baseDuration + (cascades ? Double(max(ordered.count - 2, 0)) * delayStep : 0)
+        let speed = baseDuration / duration
+        movement = Movement(origin: origin, destination: destination, lags: lags, carried: carried)
+        let timing = UISpringTimingParameters(mass: 1, stiffness: frequency * frequency * speed * speed,
+                                             damping: 2 * attenuation * speed, initialVelocity: .zero)
+        let animation = UIViewPropertyAnimator(duration: duration, timingParameters: timing)
+        animator = animation
+        animation.addAnimations { [weak self] in self?.contentOffset = CGPoint(x: 0, y: destination) }
+        animation.addCompletion { [weak self, weak animation] _ in
+            guard let self, self.animator === animation else { return }
+            self.animator = nil; self.movement = nil
+            for view in self.mounted.values { view.transform = .identity }
+            self.refresh(); self.updateClock()
+        }
+        animation.startAnimation(); updateClock()
     }
-
-    private func follow(_ index: Int?, animated: Bool) {
-        guard let index, sentenceRanges.indices.contains(index), bounds.width > 0,
-              sentenceRanges[index].range.length > 0 else { return }
-        let character = NSRange(location: sentenceRanges[index].range.location, length: 1)
-        let glyph = layoutManager.glyphRange(forCharacterRange: character, actualCharacterRange: nil)
-        let rect = layoutManager.boundingRect(forGlyphRange: glyph, in: textContainer)
-        let desired = rect.minY + textContainerInset.top - visibleHeight * 0.36
-        let maximum = max(0, contentSize.height - bounds.height)
-        followedSentence = index
-        needsFollow = false
-        setContentOffset(CGPoint(x: 0, y: min(max(0, desired), maximum)), animated: animated)
+    @discardableResult
+    private func cancelMovement(keepCorrections: Bool) -> CGFloat {
+        let offset = animator == nil ? contentOffset.y : (layer.presentation()?.bounds.origin.y ?? contentOffset.y)
+        animator?.stopAnimation(true); animator = nil; movement = nil
+        if !keepCorrections { for view in mounted.values { view.transform = .identity } }
+        setContentOffset(CGPoint(x: 0, y: offset), animated: false)
+        return offset
     }
-
     @objc private func tapped(_ gesture: UITapGestureRecognizer) {
-        var point = gesture.location(in: self)
-        point.x -= textContainerInset.left
-        point.y -= textContainerInset.top
-        guard layoutManager.numberOfGlyphs > 0 else { blankTap?(); return }
-        let glyph = layoutManager.glyphIndex(for: point, in: textContainer)
-        let rect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: textContainer)
-        guard rect.insetBy(dx: -2, dy: -3).contains(point) else { blankTap?(); return }
-        let character = layoutManager.characterIndexForGlyph(at: glyph)
-        guard let sentence = sentenceRanges.first(where: { NSLocationInRange(character, $0.range) }) else { return }
-        browsing = false
-        resumeFollow?.cancel()
-        needsFollow = true
-        seek?(sentence.startMs)
+        let point = gesture.location(in: canvas)
+        guard let (index, view) = mounted.first(where: { $0.value.frame.contains(point) }) else { inputs?.onBlankTap(); return }
+        let row = rows[index]
+        let location = CTLineGetStringIndexForPosition(row.line, gesture.location(in: view))
+        guard location != kCFNotFound,
+              let sentence = sentenceRanges.firstIndex(where: { NSLocationInRange(location, $0) }) else { inputs?.onBlankTap(); return }
+        browsing = false; resumeFollow?.cancel(); needsFollow = true
+        inputs?.onSeek(sentences[sentence].startMs)
     }
-
+    @objc private func panned(_ gesture: UIPanGestureRecognizer) {
+        // At the top edge rubber-banding produces no normalized delta; honor the pull too.
+        if gesture.state == .changed, !controlsVisible, gesture.translation(in: self).y > 0, contentOffset.y <= 0 {
+            controlsVisible = true; inputs?.onControlsVisibilityChange(true)
+        }
+    }
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-        browsing = true
-        resumeFollow?.cancel()
+        browsing = true; resumeFollow?.cancel(); cancelMovement(keepCorrections: false)
+        downwardDistance = 0; lastOffset = max(0, contentOffset.y); refresh()
     }
-
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        let offset = min(max(0, contentOffset.y), max(0, contentSize.height - bounds.height))
+        let delta = offset - lastOffset
+        lastOffset = offset
+        if trackingHeight != visibleHeight {
+            trackingHeight = visibleHeight
+            refresh()
+            return
+        }
+        if isDragging || isDecelerating {
+            // Coda LyricsScrollInterfaceVisibilityTracker: down reveals immediately;
+            // up hides after 200pt. Automatic following never toggles controls.
+            if delta < 0 {
+                downwardDistance = 0
+                if !controlsVisible { controlsVisible = true; inputs?.onControlsVisibilityChange(true) }
+            } else if delta > 0, controlsVisible {
+                downwardDistance += delta
+                if downwardDistance >= 200 {
+                    downwardDistance = 0; controlsVisible = false; inputs?.onControlsVisibilityChange(false)
+                }
+            }
+        }
+        refresh()
+    }
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
         if !decelerate { scheduleFollow() }
     }
-
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { scheduleFollow() }
-
     private func scheduleFollow() {
         resumeFollow?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.browsing = false
-            self?.needsFollow = true
-            self?.refresh()
+            self?.browsing = false; self?.needsFollow = true; self?.refresh()
         }
         resumeFollow = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work) // Coda LyricsScrollTracking.holdDuration
     }
-
+    private func updateClock() {
+        link?.isPaused = window == nil || inputs?.presented != true
+            || UIApplication.shared.applicationState == .background
+            || (inputs?.playing != true && animator == nil)
+    }
+    override func didMoveToWindow() { super.didMoveToWindow(); updateClock() }
+    @objc private func suspendRendering() { link?.isPaused = true }
+    @objc private func resumeRendering() { refresh(); updateClock() }
     func stop() {
-        link?.invalidate()
-        link = nil
-        resumeFollow?.cancel()
-        position = nil
-        seek = nil
-        blankTap = nil
+        link?.invalidate(); link = nil; resumeFollow?.cancel()
+        animator?.stopAnimation(true); animator = nil; inputs = nil
+        NotificationCenter.default.removeObserver(self)
     }
-
-    deinit { link?.invalidate(); resumeFollow?.cancel() }
+    deinit { link?.invalidate(); resumeFollow?.cancel(); NotificationCenter.default.removeObserver(self) }
 }
