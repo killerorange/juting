@@ -6,6 +6,20 @@ struct DiscoverBookCollection: View {
     let grid: Bool
     var showsRanks = false
     var onNearEnd: () -> Void = {}
+    @StateObject private var coverPrefetch = CoverPrefetchWindow()
+    @State private var measuredWidth: CGFloat = 0
+    @Environment(\.coverPrefetchEnabled) private var coverPrefetchEnabled
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @ScaledMetric(relativeTo: .body) private var rowArtworkSize: CGFloat = 48
+
+    private var prefetchConfiguration: CoverPrefetchWindow.Configuration {
+        let side = grid ? (sizeClass == .compact ? max(1, (measuredWidth - 56) / 2) : 178)
+            : min(rowArtworkSize, 72)
+        return CoverPrefetchWindow.Configuration(items: albums.map(CoverPrefetchItem.init),
+            pixels: measuredWidth > 0 || !grid ? CoverImageCache.pixelLimit(for: Double(side * displayScale)) : 640,
+            enabled: coverPrefetchEnabled && (!grid || measuredWidth > 0))
+    }
 
     var body: some View {
         Group {
@@ -16,6 +30,9 @@ struct DiscoverBookCollection: View {
             }
         }
         .padding(.horizontal, grid ? 20 : 8)
+        .onGeometryChange(for: Int.self) { Int($0.size.width.rounded()) } action: { measuredWidth = CGFloat($0) }
+        .task(id: prefetchConfiguration) { coverPrefetch.configure(prefetchConfiguration) }
+        .onDisappear { coverPrefetch.suspend() }
     }
 
     private var cells: some View {
@@ -31,6 +48,10 @@ struct DiscoverBookCollection: View {
                 }
             }
             .buttonStyle(.plain)
+            .onScrollVisibilityChange(threshold: 0.1) { visible in
+                coverPrefetch.visibility(id: album.listeningKey, isVisible: visible)
+            }
+            .onDisappear { coverPrefetch.visibility(id: album.listeningKey, isVisible: false) }
             .accessibilityIdentifier("discover_album_row_\(index)")
             .onAppear {
                 if index >= albums.count - 6 { onNearEnd() }
