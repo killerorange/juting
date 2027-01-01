@@ -17,6 +17,7 @@ struct MiniPlayerBar: View {
         var drawsBackground: Bool { self == .legacyOverlay }
     }
     @Environment(\.appContainer) private var container
+    @ObservedObject private var artwork = PlayerArtworkStore.shared
     let onTap: () -> Void
     var presentation: Presentation = .legacyOverlay
     var transitionNamespace: Namespace.ID? = nil
@@ -38,13 +39,24 @@ struct MiniPlayerBar: View {
     }
 
     var body: some View {
-        // 进入即显示（fix4）：不等待恢复，恢复前占位+禁用。
+        // 首帧读取启动种子及共享封面；恢复中的操作用 guard，不触发系统灰色 disabled 外观。
         ZStack(alignment: .bottom) {
                     HStack(spacing: presentation.isInline ? 8 : 10) {
-                        Button(action: onTap) {
+                        Button {
+                            if pm?.currentAlbum != nil { onTap() }
+                        } label: {
                             HStack(spacing: presentation.isInline ? 8 : 10) {
-                                CoverImage(url: pm?.coverUrl, size: presentation.isInline ? 30 : 40,
-                                           source: pm?.currentAlbum?.source)
+                                Group {
+                                    if let image = artwork.artwork {
+                                        Image(uiImage: image).resizable().aspectRatio(contentMode: .fill)
+                                    } else {
+                                        CoverImage(url: pm?.coverUrl, size: presentation.isInline ? 30 : 40,
+                                                   source: pm?.currentAlbum?.source, cornerRadius: 6,
+                                                   showsPlaceholderBackground: false)
+                                    }
+                                }
+                                    .frame(width: presentation.isInline ? 30 : 40,
+                                           height: presentation.isInline ? 30 : 40)
                                     .clipShape(RoundedRectangle(
                                         cornerRadius: 6, style: .continuous))
                                     .shadow(color: .black.opacity(0.15),
@@ -69,17 +81,17 @@ struct MiniPlayerBar: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .buttonStyle(.plain)
-                        .disabled(!hasMedia)
                         .accessibilityLabel("打开播放页")
                         .accessibilityHint("打开正在播放")
 
                         if !presentation.isInline {
                         transportButton("backward.fill", label: "上一章",
                                         identifier: "mini_previous_chapter") {
-                            pm?.previousChapter()
+                            if hasMedia { pm?.previousChapter() }
                         }
                         }
                         Button {
+                            guard hasMedia else { return }
                             if pm?.playbackError != nil {
                                 pm?.retryCurrentChapter()
                             } else {
@@ -95,13 +107,12 @@ struct MiniPlayerBar: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .disabled(!hasMedia)
                         .accessibilityLabel((pm?.isPlaying ?? false) ? "暂停" : "播放")
                         .accessibilityIdentifier("mini_play_pause")
                         if !presentation.isInline {
                         transportButton("forward.fill", label: "下一章",
                                         identifier: "mini_next_chapter") {
-                            pm?.nextChapter()
+                            if hasMedia { pm?.nextChapter() }
                         }
                         }
                     }
@@ -156,7 +167,6 @@ struct MiniPlayerBar: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(!hasMedia)
         .accessibilityLabel(label)
         .accessibilityIdentifier(identifier)
     }
