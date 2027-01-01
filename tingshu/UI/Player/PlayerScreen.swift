@@ -77,8 +77,6 @@ struct PlayerScreen: View {
     @State private var showsTranscript = false
     @State private var recordedError: String?
     @State private var menuMessage: String?
-    @AppStorage(AutoDownloadSettings.enabledKey) private var autoDownloadNext = false
-    @AppStorage(AutoDownloadSettings.countKey) private var autoDownloadCount = 5
     @State private var routeName = "iPhone"
     @State private var routeSymbol = "iphone"
     // Coda portrait 共享封面/控制区自动隐藏状态。
@@ -87,9 +85,6 @@ struct PlayerScreen: View {
     @State private var portraitControlsHeight: CGFloat = 320
     @State private var portraitControlsActivityGeneration = 0
     @State private var bounceScale: CGFloat = 1
-    // 卡拉OK逐字填充锚点：播放位置 1 秒一拍，帧间按倍速插值。
-    @State private var karaokeAnchorMs: Int64 = 0
-    @State private var karaokeAnchorDate = Date()
 
     private var pm: PlaybackManager? { container?.playbackManager }
     private var bookKey: String { pm?.currentAlbum?.listeningKey ?? "" }
@@ -152,20 +147,22 @@ struct PlayerScreen: View {
             updateRoute()
             ChapterTranscriptManager.shared.chapterChanged(currentKey: transcriptKey)
             Task { await refreshFavorite() }
-            autoGenerateTranscriptIfDownloaded()
+            prepareVisibleTranscript()
         }
         .onReceive(NotificationCenter.default.publisher(
             for: AVAudioSession.routeChangeNotification)
             .receive(on: RunLoop.main)) { _ in updateRoute() }
         .onReceive(NotificationCenter.default.publisher(
-            for: UIApplication.didBecomeActiveNotification)) { _ in updateRoute() }
+            for: UIApplication.didBecomeActiveNotification)) { _ in
+            updateRoute()
+            prepareVisibleTranscript()
+        }
         .onChange(of: transcriptKey) { _, _ in
             ChapterTranscriptManager.shared.chapterChanged(currentKey: transcriptKey)
-            autoGenerateTranscriptIfDownloaded()
+            prepareVisibleTranscript()
         }
-        .onChange(of: pm?.currentPositionMs) { _, newValue in
-            karaokeAnchorMs = newValue ?? 0
-            karaokeAnchorDate = Date()
+        .onChange(of: showsTranscript) { _, shown in
+            if shown { prepareVisibleTranscript() }
         }
     }
 
@@ -443,8 +440,8 @@ struct PlayerScreen: View {
                 + metrics.transportHeight + metrics.transportGap
                 + metrics.volumeHeight + metrics.utilityGap
                 + metrics.utilityHeight
-            // 与标题、控制区的内沿对齐；保留 Coda 的高度预算与居中方式。
-            let coverSize = max(0, min(controlsWidth,
+            // Coda portraitArtworkContent 原式：封面使用外层 width，高度预算保持不变。
+            let coverSize = max(0, min(width,
                 available.size.height - controlsHeight - iPadMetadataHeight - 32))
             VStack(spacing: 0) {
                 artworkLink(size: coverSize, expanded: true)
@@ -658,59 +655,28 @@ struct PlayerScreen: View {
 
     private func lyricColumn(document: TranscriptDocument,
                              pm: PlaybackManager) -> some View {
-        ZStack(alignment: .bottomLeading) {
-            GeometryReader { geo in
-                ContinuousTranscriptView(
-                    sentences: document.sentences,
-                    positionMs: pm.currentPositionMs,
-                    playing: pm.isPlaying,
-                    bottomOverlayHeight: portraitControlsCollapsed ? 0 : portraitControlsHeight + 28,
-                    position: { pm.transcriptPlaybackPositionMs },
-                    onSeek: { position in
-                        registerPortraitControlsActivity()
-                        pm.seek(to: position)
-                    },
-                    onBlankTap: { togglePortraitControlsFromTap() })
-                    .frame(width: geo.size.width, height: geo.size.height)
-                    .mask { lyricsViewportMask(height: geo.size.height) }
-            }
-            transcriptFooter(pm: pm)
-                .padding(.bottom, portraitControlsCollapsed ? 0 : portraitControlsHeight)
+        GeometryReader { geo in
+            ContinuousTranscriptView(
+                sentences: document.sentences,
+                positionMs: pm.currentPositionMs,
+                playing: pm.isPlaying,
+                presented: showsTranscript,
+                controlsVisible: !portraitControlsCollapsed,
+                bottomOverlayHeight: portraitControlsCollapsed ? 0 : portraitControlsHeight,
+                reduceMotion: reducePlayerMotion,
+                position: { pm.transcriptPlaybackPositionMs },
+                onSeek: { position in
+                    registerPortraitControlsActivity()
+                    pm.seek(to: position)
+                },
+                onBlankTap: { togglePortraitControlsFromTap() },
+                onControlsVisibilityChange: { setPortraitControlsVisible($0) })
+                .frame(width: geo.size.width, height: geo.size.height)
+                .mask { lyricsViewportMask(height: geo.size.height) }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .accessibilityIdentifier("transcript_card")
         .id(document.key)
-    }
-
-    private func transcriptFooter(pm: PlaybackManager) -> some View {
-        HStack(spacing: 8) {
-            if let album = pm.currentAlbum, let chapter = currentChapter {
-                let manager = ChapterTranscriptManager.shared
-                switch manager.phase(album: album, chapter: chapter) {
-                case .generating(_, let message):
-                    ProgressView().controlSize(.mini)
-                    Text(message).lineLimit(1)
-                    Spacer(minLength: 0)
-                    Button("取消") { manager.cancel(album: album, chapter: chapter) }
-                case .failed(let message):
-                    Text(message).lineLimit(1)
-                    Spacer(minLength: 0)
-                    Button("重试") {
-                        manager.regenerate(album: album, chapter: chapter, position: pm.currentChapterIdx)
-                    }
-                default:
-                    Text("本文稿由AI生成")
-                    Spacer()
-                    Button("重新生成") {
-                        manager.regenerate(album: album, chapter: chapter, position: pm.currentChapterIdx)
-                    }
-                    .accessibilityIdentifier("transcript_regenerate")
-                }
-            }
-        }
-        .font(.caption2)
-        .foregroundStyle(.white.opacity(0.65))
-        .padding(.vertical, 6)
     }
 
     /// Coda lyricsViewportMask 原样（overlay=控制区高度，收起时为 0）。
@@ -757,87 +723,35 @@ struct PlayerScreen: View {
     private func transcriptPlaceholder(
         phase: ChapterTranscriptManager.Phase,
         album: Album, chapter: Chapter, pm: PlaybackManager) -> some View {
-        let manager = ChapterTranscriptManager.shared
+        // No generation landing page: opening the transcript already requests it.
         VStack(spacing: 14) {
             Spacer()
             switch phase {
             case .generating(let progress, let message):
-                if let progress {
-                    ProgressView(value: progress).tint(.white)
-                } else {
-                    ProgressView().tint(.white)
-                }
-                Text(message)
-                    .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.75))
-                    .multilineTextAlignment(.center)
-                Button("取消生成") {
-                    manager.cancel(album: album, chapter: chapter)
-                }
-                .font(.subheadline.bold())
-                .accessibilityIdentifier("transcript_cancel")
+                if let progress { ProgressView(value: progress).tint(.white) }
+                else { ProgressView().tint(.white) }
+                Text(message).font(.subheadline).foregroundStyle(.white.opacity(0.75))
             case .failed(let message):
-                Text(message)
-                    .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.75))
-                    .multilineTextAlignment(.center)
-                generateButton(album: album, chapter: chapter, pm: pm)
+                Text(message).font(.subheadline).foregroundStyle(.white.opacity(0.75))
             case .needsPermission:
-                Text("生成文稿需要语音识别权限，点生成后允许即可")
-                    .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.75))
-                    .multilineTextAlignment(.center)
-                generateButton(album: album, chapter: chapter, pm: pm)
+                Text("请在系统设置中允许语音识别")
+                    .font(.subheadline).foregroundStyle(.white.opacity(0.75))
             case .idle, .ready:
-                Text("整章转成文稿，当前句高亮跟随，点哪句跳到哪听。手动生成会同时下载本章音频，识别出的内容会陆续显示。")
-                    .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.75))
-                    .multilineTextAlignment(.center)
-                generateButton(album: album, chapter: chapter, pm: pm)
+                ProgressView().tint(.white)
             }
             Spacer()
         }
-        .padding(.horizontal, 8)
-        .padding(.bottom, portraitControlsCollapsed
-                 ? 0 : portraitControlsHeight)
+        .multilineTextAlignment(.center)
+        .padding(.bottom, portraitControlsCollapsed ? 0 : portraitControlsHeight)
         .accessibilityIdentifier("transcript_card")
     }
 
-    private func generateButton(album: Album, chapter: Chapter,
-                                pm: PlaybackManager) -> some View {
-        Button("生成文稿") {
-            ChapterTranscriptManager.shared.request(
-                album: album, chapter: chapter,
-                position: pm.currentChapterIdx, userInitiated: true)
-        }
-        .font(.subheadline.bold())
-        .buttonStyle(.borderedProminent)
-        .accessibilityIdentifier("transcript_generate")
-    }
-
-    private func autoGenerateTranscriptIfDownloaded() {
-        guard let pm, let album = pm.currentAlbum,
-              let chapter = currentChapter else { return }
-        if ChapterDownloadManager.localFileURL(
-            src: album.source, albumId: album.albumId,
-            chapterIdx: chapter.index) != nil {
-            ChapterTranscriptManager.shared.request(
-                album: album, chapter: chapter,
-                position: pm.currentChapterIdx, userInitiated: false)
-        }
-        // 预生成下一章文稿（仅已下载章，自动低优先排队，不额外下载；
-        // 手动生成当前章会插队到它前面）。切到下一章时文稿已就绪。
-        let nextIdx = pm.currentChapterIdx + 1
-        if pm.currentChapters.indices.contains(nextIdx) {
-            let next = pm.currentChapters[nextIdx]
-            if ChapterDownloadManager.localFileURL(
-                src: album.source, albumId: album.albumId,
-                chapterIdx: next.index) != nil {
-                ChapterTranscriptManager.shared.request(
-                    album: album, chapter: next,
-                    position: nextIdx, userInitiated: false)
-            }
-        }
+    private func prepareVisibleTranscript() {
+        guard showsTranscript, let pm, let album = pm.currentAlbum,
+              currentChapter != nil else { return }
+        ChapterTranscriptManager.shared.preparePlaybackTranscripts(
+            album: album, chapters: pm.currentChapters,
+            currentPosition: pm.currentChapterIdx)
     }
 
     // MARK: - …菜单（按钮照 Coda NowPlayingTrackMoreMenu portrait 样式：
@@ -848,27 +762,7 @@ struct PlayerScreen: View {
             Button { activeSheet = .detail } label: {
                 Label("书籍详情", systemImage: "book")
             }
-            Button { downloadCurrentChapter() } label: {
-                Label("下载本章", systemImage: "arrow.down.circle")
-            }
-            Button { downloadNextChapters() } label: {
-                Label("下载后续 10 章", systemImage: "arrow.down.circle.dotted")
-            }
-            Toggle(isOn: $autoDownloadNext) {
-                Label("自动下载后续章", systemImage: "arrow.down.circle.dotted")
-            }
-            Menu {
-                Picker("自动下载章数", selection: $autoDownloadCount) {
-                    ForEach(AutoDownloadSettings.allowedCounts, id: \.self) {
-                        count in
-                        Text("\(count) 章").tag(count)
-                    }
-                }
-            } label: {
-                Label("自动下载章数（\(autoDownloadCount) 章）",
-                      systemImage: "list.number")
-            }
-            .disabled(!autoDownloadNext)
+
             Button {
                 menuMessage = "追更提醒已开启：书架会在有新章时显示「更新 N 章」标签。"
             } label: {
@@ -910,24 +804,6 @@ struct PlayerScreen: View {
     private var shareText: String {
         let title = pm?.currentAlbumTitle ?? ""
         return title.isEmpty ? "推荐使用橘听" : "我在橘听听《\(title)》，推荐给你"
-    }
-
-    private func downloadCurrentChapter() {
-        guard let pm, let album = pm.currentAlbum,
-              let chapter = currentChapter else { return }
-        ChapterDownloadManager.shared.enqueue(
-            album: album, chapter: chapter, position: pm.currentChapterIdx)
-        menuMessage = "本章已加入下载队列。"
-    }
-
-    private func downloadNextChapters() {
-        guard let pm, let album = pm.currentAlbum else { return }
-        let start = pm.currentChapterIdx
-        let items = pm.currentChapters.enumerated()
-            .filter { $0.offset >= start && $0.offset < start + 10 }
-            .map { (chapter: $0.element, position: $0.offset) }
-        ChapterDownloadManager.shared.enqueueBatch(album: album, chapters: items)
-        menuMessage = "后续 \(items.count) 章已加入下载队列。"
     }
 
     private func toggleSubtitles() {
@@ -1210,7 +1086,7 @@ struct PlayerScreen: View {
                             identifier: "player_transcript",
                             selected: showsTranscript) {
                     showsTranscript.toggle()
-                    if showsTranscript { autoGenerateTranscriptIfDownloaded() }
+                    if showsTranscript { prepareVisibleTranscript() }
                 }
                 .accessibilityValue(showsTranscript ? "已显示" : "已收起")
                 .accessibilityHint("切换文稿与大封面")
@@ -1872,17 +1748,17 @@ private struct RoutePickerButton: UIViewRepresentable {
 //    依赖其 PlayerService 频谱管线与 ArtworkColors 提取；橘听无频谱管线，
 //    保留封面高斯模糊+深色遮罩全屏铺满（视觉骨架一致，无流体动画）。
 // 2. 动效封面（MotionCover）：Coda 专属动态封面服务，橘听无数据源，不移植。
-// 3. 歌词逐字：Coda 有逐字时间戳原生绘制 alpha 渐显；橘听文稿只有句级
-//    时间戳，卡拉OK按句内插已读字数（白色填充推进），长段按标点细切分显示。
-// 4. 歌词浏览/跟随：级联已简化移植（逐行延迟 spring+滞后位移，
-//    delayStep 0.05、lineChange spring 照 LyricScrollMovement/Spring）；
-//    浏览态检测（isBrowsing opacity 0.72、去 blur）未移植。
+// 3. 文稿保留连续段落，Core Text 按实际折行缓存；不插入歌词式句间分段。
+//    字号/字重/视觉行距、未读墨色、前锋渐变与滚动弹簧取自 Coda。
+//    保留识别器既有词时间，旧句级缓存按字数和标点补时；不移植长音/glow。
+// 4. 跟随采用 Coda 行级延迟重映射与精确时间间隔弹簧；当前视觉行才重绘，
+//    其余行只做合成位移。为连续正文加行框不重叠约束，浏览停手 3 秒后恢复。
 // 5. 控制区自动隐藏：照 Coda 3 秒收起/点空白切换/分层 offset 与延迟；
 //    未移植 NowPlayingControlsTouchObserver 的触摸中防收起（橘听控制区
 //    交互都会经 isPlaying/页面变化重置计时，拖动进度中不收起靠
 //    scrubber 自身状态，极端长按拖动 >3s 可能收起，点空白可唤回）。
-// 6. 呈现：Coda 为 zoom/sheet 呈现带系统下滑手势；橘听 fullScreenCover
-//    无系统手势，把手点按收起（尺寸/位置照 Coda NowPlayingPresentation）。
+// 6. 呈现：ContentView 与迷你条共享系统 zoom source，照 Coda iOS 18+
+//    fullScreenCover + navigationTransition，交互下拉缩小由系统接管。
 // 7. 音质胶囊→倍速胶囊、随机→月亮睡眠定时、评论/队列/歌词→
 //    本章小结/目录/文稿、收藏→书架星星、专辑→书籍详情：数据绑定替换，
 //    尺寸/位置/动画不变。连播菜单含列表循环（PlayMode.repeatAll）。
