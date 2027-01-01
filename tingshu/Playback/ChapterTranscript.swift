@@ -63,7 +63,47 @@ struct TimedTranscriptText: Equatable, Sendable {
     let endMs: Int64
 }
 
+struct TranscriptCharacterTiming: Equatable, Sendable {
+    let startMs: Int64
+    let endMs: Int64
+}
+
 enum TranscriptLogic {
+    /// 无词级时间时按字数+标点停顿插值（fix4 连续文稿逐字填充用）。
+    static func interpolatedTimings(text: String, startMs: Int64,
+                                    endMs: Int64) -> [TranscriptCharacterTiming] {
+        let chars = Array(text)
+        guard !chars.isEmpty else { return [] }
+        let weights = chars.map { ch -> Double in
+            if "。！？!?；;…".contains(ch) { return 2.8 }
+            if "，,、：:".contains(ch) { return 1.8 }
+            return ch.isWhitespace ? 0.4 : 1
+        }
+        let total = weights.reduce(0, +)
+        let span = Double(max(0, endMs - startMs))
+        var elapsed = 0.0
+        return weights.map { weight in
+            let start = startMs + Int64(span * elapsed / total)
+            elapsed += weight
+            let end = startMs + Int64(span * elapsed / total)
+            return TranscriptCharacterTiming(startMs: start, endMs: max(start + 1, end))
+        }
+    }
+
+    static func timings(for sentence: TranscriptSentence) -> [TranscriptCharacterTiming] {
+        interpolatedTimings(text: sentence.text,
+                            startMs: sentence.startMs, endMs: sentence.endMs)
+    }
+
+    /// 已读纯白、未读 0.35，当前字平滑经过半亮。
+    static func characterOpacity(atMs position: Double,
+                                 timing: TranscriptCharacterTiming) -> Double {
+        let fraction = min(1, max(0, (position - Double(timing.startMs))
+            / Double(max(1, timing.endMs - timing.startMs))))
+        let eased = fraction * fraction * (3 - 2 * fraction)
+        return 0.35 + 0.65 * eased
+    }
+
     /// 当前句索引：最后一句 start <= 播放位置者（句间停顿保持上一句
     /// 高亮）；位置在首句之前返回 nil；超过末句返回末句。二分查找。
     static func sentenceIndex(atMs positionMs: Int64,
