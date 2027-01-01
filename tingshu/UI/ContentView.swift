@@ -11,6 +11,7 @@ import UIKit
 struct ContentView: View {
     @State private var selectedTab = 0
     @State private var showPlayer = false
+    @Namespace private var playerTransition
     /// 选择模式（章节多选 / 下载多选）期间隐藏迷你播放条，
     /// 避免与底部操作条叠层挡行；退出选择模式由子页面恢复。
     @State private var miniPlayerHiddenForSelection = false
@@ -37,7 +38,7 @@ struct ContentView: View {
             .tint(Color.accentColor) // 白蓝基调：底栏选中/链接/segmented 统一系统蓝
             .modifier(MiniPlayerAccessory(
                 isEnabled: selectedTab != 2 && !miniPlayerHiddenForSelection,
-                onTap: { showPlayer = true }))
+                onTap: { showPlayer = true }, transitionNamespace: playerTransition))
 
             // iOS 26 以下回退：legacyOverlay 悬浮胶囊，底距照 Coda
             // FloatingChrome：bottomMargin 6 + tabBarHeight 64 + barSpacing 8。
@@ -47,7 +48,7 @@ struct ContentView: View {
                 VStack {
                     Spacer()
                     if selectedTab != 2 && !miniPlayerHiddenForSelection {
-                        MiniPlayerBar(onTap: { showPlayer = true })
+                        MiniPlayerBar(onTap: { showPlayer = true }, transitionNamespace: playerTransition)
                             .padding(.bottom, 78)
                     }
                 }
@@ -56,6 +57,10 @@ struct ContentView: View {
         }
         .fullScreenCover(isPresented: $showPlayer) {
             PlayerScreen()
+                // Coda IOSMainWindow.zoomNowPlayingRoot: system owns interactive
+                // shrink-to-mini-player dismissal, including pan cancellation.
+                .navigationTransition(.zoom(sourceID: "nowPlayingSurface", in: playerTransition))
+                .presentationBackground(.clear)
         }
         .environment(\.openPlayer, { showPlayer = true })
         .environment(\.setMiniPlayerHidden, { miniPlayerHiddenForSelection = $0 })
@@ -130,7 +135,8 @@ struct ContentView: View {
         // 现显式走 `start:` 的 `.arrayPosition`，不做二次猜测。
         // 请求目录期间可能已经清空历史，不能再加载之前的书。
         guard clearedAt == ListeningLibrary.shared.historyClearedAt,
-              container.playbackManager.currentAlbum == nil else { return }
+              container.playbackManager.currentAlbum?.listeningKey == album.listeningKey,
+              container.playbackManager.currentChapters.isEmpty else { return }
         switch outcome {
         // build 54 · 需求 c：启动恢复同样 silentWrite——恢复是「读取历史」而非「产生进度」，
         // 若照写会把本书 updatedAt 顶成「现在」，覆盖用户上次真实收听的位置，
@@ -162,6 +168,7 @@ struct ContentView: View {
 private struct MiniPlayerAccessory: ViewModifier {
     let isEnabled: Bool
     let onTap: () -> Void
+    let transitionNamespace: Namespace.ID
     func body(content: Content) -> some View {
         if #available(iOS 26.1, *) {
             content.tabViewBottomAccessory(isEnabled: isEnabled) { accessory }
@@ -175,7 +182,7 @@ private struct MiniPlayerAccessory: ViewModifier {
     }
     @ViewBuilder private var accessory: some View {
         if #available(iOS 26.0, *) {
-            MiniPlayerAccessoryContent(onTap: onTap)
+            MiniPlayerAccessoryContent(onTap: onTap, transitionNamespace: transitionNamespace)
         }
     }
 }
@@ -184,9 +191,11 @@ private struct MiniPlayerAccessory: ViewModifier {
 private struct MiniPlayerAccessoryContent: View {
     @Environment(\.tabViewBottomAccessoryPlacement) private var placement
     let onTap: () -> Void
+    let transitionNamespace: Namespace.ID
     var body: some View {
         MiniPlayerBar(onTap: onTap,
-                      presentation: placement == .inline
-                          ? .inlineAccessory : .bottomAccessory)
+                      presentation: (placement.map { $0 == .inline } ?? true)
+                          ? .inlineAccessory : .bottomAccessory,
+                      transitionNamespace: transitionNamespace)
     }
 }
