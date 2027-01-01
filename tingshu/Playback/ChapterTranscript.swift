@@ -1,11 +1,61 @@
 import AVFoundation
 import Foundation
 import Speech
+import NaturalLanguage
+
+/// Task-local hints never leak from one book to another, including queued jobs.
+enum TranscriptRecognitionContext {
+    @TaskLocal static var phrases: [String] = []
+
+    static func phrases(for album: Album, chapter: Chapter) -> [String] {
+        let description = String((album.intro ?? "").prefix(12_000))
+            .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+        var candidates = [album.title, album.author, album.teller, chapter.title].compactMap { $0 }
+        let tagger = NLTagger(tagSchemes: [.nameType])
+        tagger.string = description
+        tagger.enumerateTags(in: description.startIndex..<description.endIndex, unit: .word,
+            scheme: .nameType, options: [.omitWhitespace, .omitPunctuation, .joinNames]) { tag, range in
+            if tag == .personalName || tag == .placeName || tag == .organizationName {
+                candidates.append(String(description[range]))
+            }
+            return true
+        }
+        // Quoted names and book titles also cover fictional proper nouns that
+        // the system's named-entity model may not know.
+        if let pattern = try? NSRegularExpression(pattern: "[《「『“]([^》」』”]{2,20})[》」』”]") {
+            let text = description as NSString
+            for match in pattern.matches(in: description, range: NSRange(location: 0, length: text.length)) {
+                candidates.append(text.substring(with: match.range(at: 1)))
+            }
+        }
+        var seen = Set<String>()
+        return Array(candidates.flatMap { raw in
+            raw.components(separatedBy: CharacterSet(charactersIn: "|｜/·，,：:【】[]（）()《》"))
+        }.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { (2...24).contains($0.count) && seen.insert($0).inserted }.prefix(64))
+    }
+}
+
+/// Bound partial-result work before dispatching to the UI. Recognition results
+/// can arrive faster than a long chapter can be regrouped into sentences.
+private final class TranscriptProgressGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastTime: TimeInterval = 0
+    private var lastMessage = ""
+    private var sequence = 0
+    func revision(message: String, progress: Double?) -> Int? {
+        lock.lock(); defer { lock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard message != lastMessage || now - lastTime >= 0.25 || (progress ?? 0) >= 0.99 else { return nil }
+        lastTime = now; lastMessage = message; sequence += 1
+        return sequence
+    }
+}
 
 /// 连续文稿：打开文稿页自动生成当前章；当前章完成后下载并预生成紧邻下一章。
 /// 下载使用既有低优先级文稿通道，一次一个；旧 N 章批量自动下载已停用。
 /// 转写仍串行，当前章优先；已识别句子持续发布，词时间保留进缓存。
-/// 引擎保持 build 26 的 SpeechAnalyzer / SFSpeech 实现与降级逻辑。
+/// 专名上下文先交给 DictationTranscriber；不可用时依次降级 SpeechTranscriber / SFSpeech。
 /// 缓存：Application Support/Transcripts；可选字符时间兼容旧句级 JSON。
 struct TranscriptSentence: Codable, Equatable, Identifiable, Sendable {
     let id: Int
@@ -140,8 +190,21 @@ enum TranscriptLogic {
         }
         guard !chars.isEmpty else { return [] }
 
-        let enders: Set<Character> = ["。", "！", "？", "；", "…", "\n"]
-        let softBreaks: Set<Character> = ["，", "、", "："]
+        // Local punctuation inference only at sufficiently long acoustic pauses.
+        // Never rewrite a recognized word or move its timestamp.
+        var punctuated: [(ch: Character, start: Int64, end: Int64)] = []
+        for item in chars {
+            if let previous = punctuated.last, item.start - previous.end >= 700,
+               !previous.ch.isPunctuation, !item.ch.isPunctuation,
+               !previous.ch.isWhitespace, !item.ch.isWhitespace {
+                let punctuation: Character = item.start - previous.end >= 1_200 ? "。" : "，"
+                punctuated.append((punctuation, previous.end, min(item.start, previous.end + 80)))
+            }
+            punctuated.append(item)
+        }
+        chars = punctuated
+        let enders: Set<Character> = ["。", "！", "？", "!", "?", "；", ";", "…", "\n"]
+        let softBreaks: Set<Character> = ["，", ",", "、", "：", ":"]
         var sentences: [TranscriptSentence] = []
         var start = 0
 
@@ -281,6 +344,7 @@ final class ChapterTranscriptManager {
     private var permissionTask: Task<Void, Never>?
     @ObservationIgnored private var retryTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var exhaustedRetryKeys: Set<String> = []
+    @ObservationIgnored private var activeProgressRevision = 0
 
     /// Opening the transcript is the user action. Coda loads lyrics from its
     /// track lifecycle; this app must obtain speech permission and source audio.
@@ -346,10 +410,18 @@ final class ChapterTranscriptManager {
         let key = Self.key(album: album, chapter: chapter)
         if let cached = documents[key] { return cached }
         if let loaded = store.load(key: key) {
-            documents[key] = loaded
+            cacheDocument(loaded, key: key)
             return loaded
         }
         return nil
+    }
+
+    private func cacheDocument(_ document: TranscriptDocument, key: String) {
+        let retained = Set([playbackKey, activeJob?.key, nextPlaybackJob?.key, key].compactMap { $0 })
+        documents = documents.filter { retained.contains($0.key) }
+        documents[key] = document
+        // Background generation may complete hundreds of already-downloaded
+        // chapters without a playback change. Bound that path too.
     }
 
     /// 生成中的部分文稿（无完整文稿时播放页先显示已识别句子）。
@@ -443,6 +515,14 @@ final class ChapterTranscriptManager {
     /// 切章：只取消旧章「等下载」的在线生成（避免下载队列被旧需求
     /// 占用）；已下载章的转写在后台继续，转完缓存，下次打开秒出。
     func chapterChanged(currentKey: String?) {
+        // Keep at most the active/current/next transcript in RAM. Completed
+        // documents remain on disk and reload on demand.
+        let retained = Set([currentKey, activeJob?.key, nextPlaybackJob?.key].compactMap { $0 })
+        documents = documents.filter { retained.contains($0.key) }
+        partialSentences = partialSentences.filter { retained.contains($0.key) }
+        let queuedKeys = Set(queue.map(\.key))
+        exhaustedRetryKeys.formIntersection(retained.union(queuedKeys))
+        phases = phases.filter { retained.contains($0.key) || queuedKeys.contains($0.key) }
         if playbackKey != currentKey {
             permissionTask?.cancel()
             permissionTask = nil
@@ -596,19 +676,26 @@ final class ChapterTranscriptManager {
                 throw TranscriptError.message("本章音频文件不存在，请重新下载后再生成文稿")
             }
             phases[key] = .generating(progress: 0, message: "正在生成文稿…")
-            let result = try await transcriber(fileURL) { [weak self] progress, message, partialPieces in
-                Task { @MainActor [weak self] in
-                    guard let self, self.activeJob?.id == job.id else { return }
-                    self.phases[key] = .generating(
-                        progress: progress, message: message)
-                    // 边生成边显示：增量片段拼句，句数有增长才发布，
-                    // 避免播放页高频重绘。
-                    if let partialPieces, !partialPieces.isEmpty {
-                        let sentences = TranscriptLogic.buildSentences(
-                            from: partialPieces)
-                        if sentences.count
-                            > (self.partialSentences[key]?.count ?? 0) {
-                            self.partialSentences[key] = sentences
+            let hints = await Task.detached(priority: .utility) { [album = job.album, chapter = job.chapter] in
+                TranscriptRecognitionContext.phrases(for: album, chapter: chapter)
+            }.value
+            try Task.checkCancellation()
+            let progressGate = TranscriptProgressGate()
+            activeProgressRevision = 0
+            let result = try await TranscriptRecognitionContext.$phrases.withValue(
+                hints) {
+                try await transcriber(fileURL) { [weak self] progress, message, partialPieces in
+                    guard let revision = progressGate.revision(message: message, progress: progress) else { return }
+                    Task.detached(priority: .utility) { [weak self] in
+                        let sentences = partialPieces.map { TranscriptLogic.buildSentences(from: $0) } ?? []
+                        await MainActor.run { [weak self] in
+                            guard let self, self.activeJob?.id == job.id,
+                                  revision > self.activeProgressRevision else { return }
+                            self.activeProgressRevision = revision
+                            self.phases[key] = .generating(progress: progress, message: message)
+                            if sentences.count > (self.partialSentences[key]?.count ?? 0) {
+                                self.partialSentences[key] = sentences
+                            }
                         }
                     }
                 }
@@ -622,7 +709,12 @@ final class ChapterTranscriptManager {
                 durationMs: result.durationMs, sentences: result.sentences)
             try store.save(document)
             exhaustedRetryKeys.remove(key)
-            documents[key] = document
+            cacheDocument(document, key: key)
+            let retained = Set([playbackKey, activeJob?.key, nextPlaybackJob?.key, key].compactMap { $0 })
+            phases = phases.filter { entry in
+                if case .ready = entry.value { return retained.contains(entry.key) }
+                return true
+            }
             partialSentences[key] = nil
             if !queue.contains(where: { $0.key == key }) {
                 phases[key] = .ready
@@ -735,6 +827,19 @@ enum TranscriptEngine {
         }
 
         if #available(iOS 26.0, *) {
+            // Apple documents contextualStrings for DictationTranscriber.
+            // One local pass, never a parallel second recognizer or cloud LLM.
+            if !TranscriptRecognitionContext.phrases.isEmpty {
+                do {
+                    let pieces = try await transcribeWithContextualAnalyzer(
+                        fileURL: fileURL, durationMs: durationMs, progress: progress)
+                    let sentences = TranscriptLogic.buildSentences(from: pieces)
+                    if !sentences.isEmpty {
+                        return Result(sentences: sentences, engine: "dictation-contextual", durationMs: durationMs)
+                    }
+                } catch is CancellationError { throw CancellationError() }
+                catch { progress(nil, "专名增强识别暂不可用，正在切换系统识别…", nil) }
+            }
             do {
                 let pieces = try await transcribeWithAnalyzer(
                     fileURL: fileURL, durationMs: durationMs, progress: progress)
@@ -774,6 +879,67 @@ enum TranscriptEngine {
     }
 
     // MARK: - SpeechAnalyzer（iOS 26 首选）
+
+    @available(iOS 26.0, *)
+    private static func transcribeWithContextualAnalyzer(
+        fileURL: URL, durationMs: Int64,
+        progress: @escaping Progress) async throws -> [TimedTranscriptText] {
+        guard let locale = await DictationTranscriber.supportedLocale(
+                  equivalentTo: Locale(identifier: "zh-CN")) else {
+            throw TranscriptError.unavailable
+        }
+        // 文件转写：不 volatile、要逐词时间戳（高亮/点句跳转靠它）。
+        let transcriber = DictationTranscriber(
+            locale: locale, contentHints: [], transcriptionOptions: [.punctuation], reportingOptions: [],
+            attributeOptions: [.audioTimeRange])
+        let installed = await DictationTranscriber.installedLocales.contains {
+            $0.identifier(.bcp47) == locale.identifier(.bcp47)
+        }
+        if !installed {
+            progress(nil, "正在下载文稿识别模型…", nil)
+            if let request = try await AssetInventory.assetInstallationRequest(
+                supporting: [transcriber]) {
+                try await request.downloadAndInstall()
+            }
+        }
+        try Task.checkCancellation()
+        let analyzer = SpeechAnalyzer(modules: [transcriber])
+        let context = AnalysisContext()
+        context.contextualStrings[.general] = TranscriptRecognitionContext.phrases
+        try await analyzer.setContext(context)
+        let audioFile = try AVAudioFile(forReading: fileURL)
+        let box = TimedTextBox()
+        let reader = Task {
+            for try await result in transcriber.results where result.isFinal {
+                box.append(Self.pieces(text: result.text, range: result.range))
+                let endMs = result.range.end.seconds.isFinite
+                    ? Int64(result.range.end.seconds * 1000) : 0
+                if durationMs > 0, endMs > 0 {
+                    progress(min(0.99, Double(endMs) / Double(durationMs)),
+                             "正在生成文稿…", box.all)
+                }
+            }
+        }
+        do {
+            try await withTaskCancellationHandler {
+                if let lastSample = try await analyzer.analyzeSequence(from: audioFile) {
+                    try await analyzer.finalizeAndFinish(through: lastSample)
+                } else {
+                    await analyzer.cancelAndFinishNow()
+                }
+                try await reader.value
+            } onCancel: {
+                reader.cancel()
+                Task { await analyzer.cancelAndFinishNow() }
+            }
+        } catch {
+            reader.cancel()
+            await analyzer.cancelAndFinishNow()
+            if Task.isCancelled { throw CancellationError() }
+            throw error
+        }
+        return box.all
+    }
 
     @available(iOS 26.0, *)
     private static func transcribeWithAnalyzer(
@@ -827,6 +993,7 @@ enum TranscriptEngine {
             }
         } catch {
             reader.cancel()
+            await analyzer.cancelAndFinishNow()
             if Task.isCancelled { throw CancellationError() }
             throw error
         }
@@ -836,33 +1003,38 @@ enum TranscriptEngine {
     @available(iOS 26.0, *)
     private static func pieces(
         from result: SpeechTranscriber.Result) -> [TimedTranscriptText] {
+        pieces(text: result.text, range: result.range)
+    }
+
+    @available(iOS 26.0, *)
+    private static func pieces(text: AttributedString, range: CMTimeRange) -> [TimedTranscriptText] {
         var pieces: [TimedTranscriptText] = []
-        for run in result.text.runs {
-            let text = String(result.text[run.range].characters)
-            guard !text.isEmpty else { continue }
+        for run in text.runs {
+            let fragment = String(text[run.range].characters)
+            guard !fragment.isEmpty else { continue }
             if let range = run.audioTimeRange,
                range.start.seconds.isFinite, range.end.seconds.isFinite {
                 pieces.append(TimedTranscriptText(
-                    text: text,
+                    text: fragment,
                     startMs: Int64(range.start.seconds * 1000),
                     endMs: Int64(range.end.seconds * 1000)))
-            } else if result.range.start.seconds.isFinite,
-                      result.range.end.seconds.isFinite {
+            } else if range.start.seconds.isFinite,
+                      range.end.seconds.isFinite {
                 // 无逐词时间戳的 run 用整段范围兜底（切句时线性插值）。
                 pieces.append(TimedTranscriptText(
-                    text: text,
-                    startMs: Int64(result.range.start.seconds * 1000),
-                    endMs: Int64(result.range.end.seconds * 1000)))
+                    text: fragment,
+                    startMs: Int64(range.start.seconds * 1000),
+                    endMs: Int64(range.end.seconds * 1000)))
             }
         }
         if pieces.isEmpty {
-            let text = String(result.text.characters)
-            if !text.isEmpty, result.range.start.seconds.isFinite {
+            let fragment = String(text.characters)
+            if !fragment.isEmpty, range.start.seconds.isFinite {
                 pieces.append(TimedTranscriptText(
-                    text: text,
-                    startMs: Int64(result.range.start.seconds * 1000),
-                    endMs: Int64(max(result.range.end.seconds,
-                                     result.range.start.seconds) * 1000)))
+                    text: fragment,
+                    startMs: Int64(range.start.seconds * 1000),
+                    endMs: Int64(max(range.end.seconds,
+                                     range.start.seconds) * 1000)))
             }
         }
         return pieces
@@ -974,7 +1146,8 @@ enum TranscriptEngine {
         let request = SFSpeechURLRecognitionRequest(url: url)
         request.shouldReportPartialResults = true
         request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
-        request.taskHint = .unspecified
+        request.contextualStrings = TranscriptRecognitionContext.phrases
+        request.taskHint = .dictation
         request.addsPunctuation = true
         let box = SegmentRecognitionBox()
         return try await withTaskCancellationHandler {
