@@ -657,6 +657,8 @@ struct PlayerScreen: View {
                         }
                     }
                     .contentShape(Rectangle())
+                    .simultaneousGesture(TapGesture()
+                        .onEnded { togglePortraitControlsFromTap() })
                     .clipped()
                     .mask { lyricsViewportMask(height: geo.size.height) }
                     .onAppear {
@@ -664,8 +666,10 @@ struct PlayerScreen: View {
                                        anchor: UnitPoint(x: 0.5, y: 0.36))
                     }
                     .onChange(of: currentIndex) { _, newIndex in
+                        // Coda LyricScrollSpring.lineChange：frequency 10、
+                        // dampingRatio 0.9 → stiffness 100、damping 18。
                         withAnimation(.interpolatingSpring(
-                            mass: 1, stiffness: 350, damping: 40,
+                            mass: 1, stiffness: 100, damping: 18,
                             initialVelocity: 0)) {
                             proxy.scrollTo(lines[newIndex].id,
                                            anchor: UnitPoint(x: 0.5, y: 0.36))
@@ -732,6 +736,15 @@ struct PlayerScreen: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .opacity(opacity)
+                // Coda 级联：换句时各行按与当前行距离逐行延迟跟随，
+                // 非当前行带滞后位移，尾行慢启动再追上（MeloX cascade 简化移植，
+                // delayStep 0.05 照 LyricScrollMovement）。
+                .offset(y: isActive ? 0 : CGFloat(min(abs(distance), 6)) * 2)
+                .animation(reducePlayerMotion ? nil
+                           : .interpolatingSpring(mass: 1, stiffness: 100,
+                                                  damping: 18)
+                               .delay(Double(min(abs(distance), 8)) * 0.05),
+                           value: currentIndex)
                 .scaleEffect(isActive ? 1 : 0.98, anchor: .leading)
                 .shadow(color: .white.opacity(isActive ? 0.14 : 0),
                         radius: isActive ? 12 : 0)
@@ -750,7 +763,7 @@ struct PlayerScreen: View {
         .accessibilityIdentifier("transcript_sentence_\(line.id)")
     }
 
-    /// 卡拉OK逐字高亮：当前段按句时间戳内插已读字数，已读暖粉、未读白，
+    /// 卡拉OK逐字高亮：当前段按句时间戳内插已读字数，已读纯白填充、未读白 0.35，
     /// 整段完整折行（Coda 逐字为原生绘制 alpha 渐显，橘听无逐字时间戳，
     /// 按句内插，见文件末尾差异说明）。
     private func karaokeText(line: TranscriptSentence, isCurrent: Bool,
@@ -765,8 +778,10 @@ struct PlayerScreen: View {
         var attributed = AttributedString()
         for (idx, ch) in chars.enumerated() {
             var piece = AttributedString(String(ch))
-            piece.foregroundColor = idx < readCount
-                ? Color(red: 1.0, green: 0.62, blue: 0.62) : .white
+            // Coda 白色填充推进：已读纯白、未读白 0.35，推进前锋字半亮。
+            piece.foregroundColor = idx < readCount ? .white
+                : idx == readCount ? .white.opacity(0.65)
+                : .white.opacity(0.35)
             attributed += piece
         }
         return Text(attributed)
@@ -1857,10 +1872,10 @@ private struct RoutePickerButton: UIViewRepresentable {
 //    保留封面高斯模糊+深色遮罩全屏铺满（视觉骨架一致，无流体动画）。
 // 2. 动效封面（MotionCover）：Coda 专属动态封面服务，橘听无数据源，不移植。
 // 3. 歌词逐字：Coda 有逐字时间戳原生绘制 alpha 渐显；橘听文稿只有句级
-//    时间戳，卡拉OK按句内插已读字数（暖粉），长段按标点细切分显示。
-// 4. 歌词浏览/跟随：Coda 有 LyricScrollMovement 逐行级联位移与浏览态
-//    （isBrowsing 时 opacity 0.72、去 blur）；橘听用 spring scrollTo
-//    锚点 0.36 跟随，未移植级联位移与浏览态检测。
+//    时间戳，卡拉OK按句内插已读字数（白色填充推进），长段按标点细切分显示。
+// 4. 歌词浏览/跟随：级联已简化移植（逐行延迟 spring+滞后位移，
+//    delayStep 0.05、lineChange spring 照 LyricScrollMovement/Spring）；
+//    浏览态检测（isBrowsing opacity 0.72、去 blur）未移植。
 // 5. 控制区自动隐藏：照 Coda 3 秒收起/点空白切换/分层 offset 与延迟；
 //    未移植 NowPlayingControlsTouchObserver 的触摸中防收起（橘听控制区
 //    交互都会经 isPlaying/页面变化重置计时，拖动进度中不收起靠
