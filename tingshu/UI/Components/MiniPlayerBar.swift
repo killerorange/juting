@@ -6,6 +6,7 @@ import SwiftUI
 /// 点条身展开播放页。搜索页/选择模式隐藏规则在 ContentView 保留。
 struct MiniPlayerBar: View {
     @Environment(\.appContainer) private var container
+    @Environment(\.colorScheme) private var colorScheme
     let onTap: () -> Void
 
     private var pm: PlaybackManager? { container?.playbackManager }
@@ -28,12 +29,12 @@ struct MiniPlayerBar: View {
         Group {
             if hasMedia {
                 ZStack(alignment: .bottom) {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 12) {
                         Button(action: onTap) {
-                            CoverImage(url: pm?.coverUrl, size: 42,
+                            CoverImage(url: pm?.coverUrl, size: 48,
                                        source: pm?.currentAlbum?.source)
                                 .clipShape(RoundedRectangle(
-                                    cornerRadius: 8, style: .continuous))
+                                    cornerRadius: 10, style: .continuous))
                                 .shadow(color: .black.opacity(0.14),
                                         radius: 3, y: 1)
                         }
@@ -44,10 +45,10 @@ struct MiniPlayerBar: View {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(pm?.currentAlbumTitle.isEmpty == false
                                      ? pm!.currentAlbumTitle : "正在播放")
-                                    .font(.system(size: 14, weight: .semibold))
+                                    .font(.system(size: 16, weight: .semibold))
                                     .lineLimit(1)
                                 Text(chapterLine)
-                                    .font(.system(size: 12))
+                                    .font(.system(size: 13))
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             }
@@ -71,8 +72,8 @@ struct MiniPlayerBar: View {
                                   ? "arrow.clockwise"
                                   : (pm?.isPlaying ?? false)
                                       ? "pause.fill" : "play.fill")
-                                .font(.title3)
-                                .frame(width: 40, height: 44)
+                                .font(.system(size: 24))
+                                .frame(width: 44, height: 48)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -83,9 +84,9 @@ struct MiniPlayerBar: View {
                             pm?.nextChapter()
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.top, 8)
-                    .padding(.bottom, 10)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 9)
+                    .padding(.bottom, 11)
 
                     if let pm {
                         MiniProgressLine(pm: pm)
@@ -121,7 +122,11 @@ struct MiniPlayerBar: View {
                         Button(ListeningLibrary.rate(s)) { pm?.speed = s }
                     }
                 }
-                .glassCard(cornerRadius: 26) // Coda iPadChromeCornerRadius
+                .background(colorScheme == .dark
+                            ? Color(white: 0.16) : .white,
+                            in: Capsule())
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.14),
+                        radius: 14, y: 4)
                 .padding(.horizontal, 16) // Coda playerBarHorizontalMargin
             }
         }
@@ -132,8 +137,8 @@ struct MiniPlayerBar: View {
                                  action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.body)
-                .frame(width: 40, height: 44)
+                .font(.system(size: 19))
+                .frame(width: 42, height: 48)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -151,7 +156,7 @@ private struct MiniProgressLine: View {
                 Capsule()
                     .fill(Color.primary.opacity(0.14))
                 Capsule()
-                    .fill(Color.accentColor)
+                    .fill(Color.primary.opacity(0.75))
                     .frame(width: geo.size.width * fraction)
             }
         }
