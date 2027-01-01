@@ -119,7 +119,7 @@ struct PlayerScreen: View {
                     + geo.safeAreaInsets.bottom)
             ZStack(alignment: .top) {
                 portraitLayout(size: geo.size)
-                dismissIndicator
+                dismissIndicator(height: geo.size.height > geo.size.width ? 44 : 82)
             }
             // 前景只使用安全区尺寸。全屏背景不能作为 ZStack 的尺寸来源：
             // 它比 geo.size 多出四边 insets，会让底部对齐的控制区越过可见底边。
@@ -150,6 +150,7 @@ struct PlayerScreen: View {
         .task(id: favoriteKey) { await refreshFavorite() }
         .onAppear {
             updateRoute()
+            ChapterTranscriptManager.shared.chapterChanged(currentKey: transcriptKey)
             Task { await refreshFavorite() }
             autoGenerateTranscriptIfDownloaded()
         }
@@ -159,6 +160,7 @@ struct PlayerScreen: View {
         .onReceive(NotificationCenter.default.publisher(
             for: UIApplication.didBecomeActiveNotification)) { _ in updateRoute() }
         .onChange(of: transcriptKey) { _, _ in
+            ChapterTranscriptManager.shared.chapterChanged(currentKey: transcriptKey)
             autoGenerateTranscriptIfDownloaded()
         }
         .onChange(of: pm?.currentPositionMs) { _, newValue in
@@ -168,13 +170,13 @@ struct PlayerScreen: View {
     }
 
     /// Coda NowPlayingPresentation 把手原样：60×5、白 0.52、距顶 8，
-    /// 命中区 180×82，点按收起（橘听 fullScreenCover 无系统下滑手势）。
-    private var dismissIndicator: some View {
+    /// 命中区竖屏 180×44、横屏 180×82（Coda NowPlayingPresentation），避免覆盖大封面。
+    private func dismissIndicator(height: CGFloat) -> some View {
         Capsule()
             .fill(.white.opacity(0.52))
             .frame(width: 60, height: 5)
             .padding(.top, 8)
-            .frame(width: 180, height: 82, alignment: .top)
+            .frame(width: 180, height: height, alignment: .top)
             .contentShape(Rectangle())
             .onTapGesture { dismiss() }
             .accessibilityLabel("下拉关闭播放页")
@@ -473,7 +475,7 @@ struct PlayerScreen: View {
     }
 
     /// Coda portraitSharedArtwork 原样：一层封面在小（72）/大之间旅行，
-    /// 暂停时大封面内缩到 0.74。点小封面收起，点大封面切换控制区显隐。
+    /// 暂停时大封面内缩到 0.74。大、小封面点击均收起播放页，详情仅通过“…”菜单。
     @ViewBuilder
     private func portraitSharedArtwork(expanded: Bool,
                                        headerLeading: CGFloat) -> some View {
@@ -544,13 +546,13 @@ struct PlayerScreen: View {
             .frame(width: size, height: size)
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .onTapGesture {
-                if expanded { togglePortraitControlsFromTap() } else { dismiss() }
+                dismiss()
             }
             .accessibilityElement()
             .accessibilityAddTraits(.isButton)
-            .accessibilityLabel(expanded ? "切换播放控制区" : "收起播放页")
+            .accessibilityLabel("收起播放页")
             .accessibilityAction {
-                if expanded { togglePortraitControlsFromTap() } else { dismiss() }
+                dismiss()
             }
             .accessibilityIdentifier(expanded ? "player_large_cover"
                                               : "player_collapse_cover")
@@ -656,97 +658,64 @@ struct PlayerScreen: View {
 
     private func lyricColumn(document: TranscriptDocument,
                              pm: PlaybackManager) -> some View {
-        let lines = Self.displayLines(document.sentences)
-        let currentIndex = TranscriptLogic.sentenceIndex(
-            atMs: pm.currentPositionMs, sentences: lines) ?? 0
-        return VStack(spacing: 0) {
+        ZStack(alignment: .bottomLeading) {
             GeometryReader { geo in
-                let fontSize = min(48, max(36, 36 + (geo.size.width - 600) * 0.035))
-                    .rounded()
-                ScrollViewReader { proxy in
-                    ScrollView(showsIndicators: false) {
-                        LazyVStack(alignment: .leading,
-                                   spacing: 25 * fontSize / 36) {
-                            Color.clear.frame(height: geo.size.height * 0.36)
-                            ForEach(Array(lines.enumerated()),
-                                    id: \.element.id) { index, line in
-                                lyricRow(line: line, index: index,
-                                         currentIndex: currentIndex,
-                                         fontSize: fontSize, pm: pm)
-                            }
-                            Color.clear.frame(height: geo.size.height * 0.64)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                    .simultaneousGesture(TapGesture()
-                        .onEnded { togglePortraitControlsFromTap() })
-                    .clipped()
+                ContinuousTranscriptView(
+                    sentences: document.sentences,
+                    positionMs: pm.currentPositionMs,
+                    playing: pm.isPlaying,
+                    bottomOverlayHeight: portraitControlsCollapsed ? 0 : portraitControlsHeight + 28,
+                    position: { pm.transcriptPlaybackPositionMs },
+                    onSeek: { position in
+                        registerPortraitControlsActivity()
+                        pm.seek(to: position)
+                    },
+                    onBlankTap: { togglePortraitControlsFromTap() })
+                    .frame(width: geo.size.width, height: geo.size.height)
                     .mask { lyricsViewportMask(height: geo.size.height) }
-                    .onAppear {
-                        proxy.scrollTo(lines[currentIndex].id,
-                                       anchor: UnitPoint(x: 0.5, y: 0.36))
-                    }
-                    .onChange(of: currentIndex) { _, newIndex in
-                        // Coda LyricScrollSpring.lineChange：frequency 10、
-                        // dampingRatio 0.9 → stiffness 100、damping 18。
-                        withAnimation(.interpolatingSpring(
-                            mass: 1, stiffness: 100, damping: 18,
-                            initialVelocity: 0)) {
-                            proxy.scrollTo(lines[newIndex].id,
-                                           anchor: UnitPoint(x: 0.5, y: 0.36))
-                        }
-                    }
-                }
             }
-            HStack {
-                Text(document.engine == "partial"
-                     ? "本文稿由AI生成 · 生成中，已识别部分先显示"
-                     : "本文稿由AI生成")
-                    .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.45))
-                Spacer()
-                if document.engine == "partial" {
-                    Button("取消生成") {
-                        if let album = pm.currentAlbum,
-                           let chapter = currentChapter {
-                            ChapterTranscriptManager.shared.cancel(
-                                album: album, chapter: chapter)
-                        }
+            transcriptFooter(pm: pm)
+                .padding(.bottom, portraitControlsCollapsed ? 0 : portraitControlsHeight)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .accessibilityIdentifier("transcript_card")
+        .id(document.key)
+    }
+
+    private func transcriptFooter(pm: PlaybackManager) -> some View {
+        HStack(spacing: 8) {
+            if let album = pm.currentAlbum, let chapter = currentChapter {
+                let manager = ChapterTranscriptManager.shared
+                switch manager.phase(album: album, chapter: chapter) {
+                case .generating(_, let message):
+                    ProgressView().controlSize(.mini)
+                    Text(message).lineLimit(1)
+                    Spacer(minLength: 0)
+                    Button("取消") { manager.cancel(album: album, chapter: chapter) }
+                case .failed(let message):
+                    Text(message).lineLimit(1)
+                    Spacer(minLength: 0)
+                    Button("重试") {
+                        manager.regenerate(album: album, chapter: chapter, position: pm.currentChapterIdx)
                     }
-                    .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.65))
-                    .accessibilityIdentifier("transcript_cancel")
-                }
-                if document.engine != "partial" {
+                default:
+                    Text("本文稿由AI生成")
+                    Spacer()
                     Button("重新生成") {
-                        if let album = pm.currentAlbum,
-                           let chapter = currentChapter {
-                            ChapterTranscriptManager.shared.regenerate(
-                                album: album, chapter: chapter,
-                                position: pm.currentChapterIdx)
-                        }
+                        manager.regenerate(album: album, chapter: chapter, position: pm.currentChapterIdx)
                     }
-                    .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.65))
                     .accessibilityIdentifier("transcript_regenerate")
                 }
             }
-            .padding(.top, 6)
-            .padding(.bottom, portraitControlsCollapsed
-                     ? 0 : portraitControlsHeight)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("transcript_card")
+        .font(.caption2)
+        .foregroundStyle(.white.opacity(0.65))
+        .padding(.vertical, 6)
     }
 
-    /// Coda lyricsViewportMask 公式。Coda 歌词视口是全高、控制区浮在
-    /// 上面，故 mask 扣 bottomOverlayHeight；橘听文稿区已用页脚
-    /// padding 预留控制区高度，视口本身就在控制区上方，再扣一次会把
-    /// 当前行以下整片遮没（真机实测只剩顶部一句）。故 overlay=0，
-    /// 只保留上下渐隐。
+    /// Coda lyricsViewportMask 原样（overlay=控制区高度，收起时为 0）。
     private func lyricsViewportMask(height: CGFloat) -> some View {
-        let overlay: CGFloat = 0
+        let overlay = portraitControlsCollapsed ? 0 : portraitControlsHeight
         let bottom = min(1, max(0.12, (height - overlay) / max(height, 1)))
         return LinearGradient(stops: [
             .init(color: .clear, location: 0),
@@ -759,210 +728,29 @@ struct PlayerScreen: View {
                    value: bottom)
     }
 
-    /// Coda AppleMusicLyricRow 原样数值。
-    private func lyricRow(line: TranscriptSentence, index: Int,
-                          currentIndex: Int, fontSize: CGFloat,
-                          pm: PlaybackManager) -> some View {
-        let distance = index - currentIndex
-        let isActive = distance == 0
-        let opacity: Double = isActive ? 1
-            : distance < 0 ? 0.30
-            : max(0.30, 0.58 - Double(abs(distance)) * 0.055)
-        let blur: CGFloat = isActive ? 0
-            : min(3.5, CGFloat(abs(distance)) * 0.65)
-        return Button { pm.seek(to: line.startMs) } label: {
-            karaokeText(line: line, isCurrent: isActive, pm: pm)
-                .font(.system(size: fontSize, weight: .bold))
-                .foregroundStyle(.white)
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .opacity(opacity)
-                // Coda 级联：换句时各行按与当前行距离逐行延迟跟随，
-                // 非当前行带滞后位移，尾行慢启动再追上（MeloX cascade 简化移植，
-                // delayStep 0.05 照 LyricScrollMovement）。
-                .offset(y: isActive ? 0 : CGFloat(min(abs(distance), 6)) * 2)
-                .animation(reducePlayerMotion ? nil
-                           : .interpolatingSpring(mass: 1, stiffness: 100,
-                                                  damping: 18)
-                               .delay(Double(min(abs(distance), 8)) * 0.05),
-                           value: currentIndex)
-                .scaleEffect(isActive ? 1 : 0.98, anchor: .leading)
-                .shadow(color: .white.opacity(isActive ? 0.14 : 0),
-                        radius: isActive ? 12 : 0)
-                .animation(reducePlayerMotion ? nil : .interpolatingSpring(
-                    mass: 1, stiffness: 100, damping: 18), value: opacity)
-                .blur(radius: blur)
-                .animation(reducePlayerMotion ? nil
-                           : .timingCurve(0.33, 0, 0.2, 0.1, duration: 0.12),
-                           value: blur)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(LyricPressButtonStyle())
-        .id(line.id)
-        .accessibilityAddTraits(isActive ? [.isSelected] : [])
-        .accessibilityHint("跳转到这句文稿")
-        .accessibilityIdentifier("transcript_sentence_\(line.id)")
-    }
-
-    /// 卡拉OK逐字填充（照 Coda KaraokeLyricLine：已读纯白、未读白 0.35、
-    /// 前锋字 alpha 平滑渐显）。文稿句时间戳来自 SpeechAnalyzer 词级
-    /// 时间戳拼句；句内逐字按字数+标点停顿加权内插。播放位置 1 秒一拍，
-    /// TimelineView 50ms 帧驱动、锚点+倍速插值，填充平滑移动不跳变；
-    /// 只重绘当前行文本，不牵连整列。
-    @ViewBuilder
-    private func karaokeText(line: TranscriptSentence, isCurrent: Bool,
-                             pm: PlaybackManager) -> some View {
-        if isCurrent, line.endMs > line.startMs {
-            TimelineView(.periodic(from: .now, by: 0.05)) { context in
-                Text(Self.karaokeAttributed(
-                    line: line,
-                    positionMs: estimatedPositionMs(pm: pm, now: context.date)))
-            }
-        } else {
-            Text(line.text)
-        }
-    }
-
-    private func estimatedPositionMs(pm: PlaybackManager, now: Date) -> Int64 {
-        guard pm.isPlaying else { return pm.currentPositionMs }
-        // 锚点过期（切章/拖动后首拍未到）直接用真实位置，不外推。
-        let elapsed = now.timeIntervalSince(karaokeAnchorDate)
-        guard elapsed >= 0, elapsed < 2 else { return pm.currentPositionMs }
-        let estimated = karaokeAnchorMs
-            + Int64(elapsed * Double(pm.speed) * 1000)
-        // 不跑在真实位置前面超过一拍，防填充冲过声音。
-        return min(estimated, pm.currentPositionMs + 1000)
-    }
-
-    private static func karaokeAttributed(
-        line: TranscriptSentence, positionMs: Int64) -> AttributedString {
-        let progress = min(1, max(0, Double(positionMs - line.startMs)
-                                   / Double(line.endMs - line.startMs)))
-        let chars = Array(line.text)
-        // 标点停顿加权：句读处填充慢下来，贴近朗读节奏。
-        let weights: [Double] = chars.map { ch in
-            if "。！？；…".contains(ch) { return 2.5 }
-            if "，、：".contains(ch) { return 1.8 }
-            if ch.isWhitespace { return 0.4 }
-            return 1
-        }
-        let total = max(weights.reduce(0, +), 0.001)
-        var attributed = AttributedString()
-        var consumed = 0.0
-        for (idx, ch) in chars.enumerated() {
-            let charStart = consumed / total
-            consumed += weights[idx]
-            let charEnd = consumed / total
-            var piece = AttributedString(String(ch))
-            if progress >= charEnd {
-                piece.foregroundColor = .white
-            } else if progress <= charStart {
-                piece.foregroundColor = .white.opacity(0.35)
-            } else {
-                // 前锋字：alpha 随填充进度 0.35→1 平滑渐显。
-                let frac = (progress - charStart) / max(charEnd - charStart, 0.001)
-                piece.foregroundColor = .white.opacity(0.35 + 0.65 * frac)
-            }
-            attributed += piece
-        }
-        return attributed
-    }
-
-    private static var displayLinesCache:
-        (key: String, lines: [TranscriptSentence])?
-
-    static func displayLines(_ sentences: [TranscriptSentence])
-        -> [TranscriptSentence] {
-        let cacheKey = "\(sentences.count)|\(sentences.first?.startMs ?? 0)|"
-            + "\(sentences.last?.endMs ?? 0)|"
-            + "\(sentences.reduce(0) { $0 + $1.text.count })"
-        if let cached = displayLinesCache, cached.key == cacheKey {
-            return cached.lines
-        }
-        var result: [TranscriptSentence] = []
-        var nextId = 0
-        for sentence in sentences {
-            let pieces = splitPieces(sentence.text)
-            guard pieces.count > 1 else {
-                result.append(TranscriptSentence(
-                    id: nextId, startMs: sentence.startMs,
-                    endMs: sentence.endMs, text: sentence.text))
-                nextId += 1
-                continue
-            }
-            let totalChars = max(1, pieces.reduce(0) { $0 + $1.count })
-            let span = max(0, sentence.endMs - sentence.startMs)
-            var consumed = 0
-            for piece in pieces {
-                let start = sentence.startMs
-                    + span * Int64(consumed) / Int64(totalChars)
-                consumed += piece.count
-                let end = sentence.startMs
-                    + span * Int64(consumed) / Int64(totalChars)
-                result.append(TranscriptSentence(
-                    id: nextId, startMs: start, endMs: end, text: piece))
-                nextId += 1
-            }
-        }
-        displayLinesCache = (cacheKey, result)
-        return result
-    }
-
-    private static func splitPieces(_ text: String) -> [String] {
-        let strong: Set<Character> = ["。", "！", "？", "；", ";", "…"]
-        let soft: Set<Character> = ["，", ",", "、", "：", ":"]
-        var pieces: [String] = []
-        var current = ""
-        for ch in text {
-            current.append(ch)
-            if strong.contains(ch), current.count >= 8 {
-                pieces.append(current)
-                current = ""
-            } else if soft.contains(ch), current.count >= 12 {
-                pieces.append(current)
-                current = ""
-            } else if current.count >= 26 {
-                pieces.append(current)
-                current = ""
-            }
-        }
-        if !current.isEmpty { pieces.append(current) }
-        if pieces.count > 1, let last = pieces.last, last.count < 6 {
-            pieces[pieces.count - 2] += last
-            pieces.removeLast()
-        }
-        return pieces.map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-    }
-
     private func liveSubtitleLines(pm: PlaybackManager) -> some View {
         let engine = pm.subtitles
-        let history = engine.lines.suffix(6).map(\.text)
-        let current = engine.partial.isEmpty
-            ? (engine.statusText ?? "正在识别…") : engine.partial
-        return VStack(alignment: .leading, spacing: 25) {
-            Spacer()
-            ForEach(Array(history.enumerated()), id: \.offset) { idx, text in
-                Text(text)
-                    .font(.system(size: 36, weight: .bold))
-                    .foregroundStyle(.white.opacity(
-                        0.30 + 0.28 * Double(idx + 1)
-                            / Double(max(1, history.count))))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+        let current = engine.partial.isEmpty ? (engine.statusText ?? "正在识别…") : engine.partial
+        let text = engine.lines.map(\.text).joined() + current
+        return ScrollViewReader { proxy in
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(text)
+                        .font(.system(size: 20))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .lineSpacing(7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Color.clear.frame(height: 1).id("live_transcript_end")
+                }
             }
-            Text(current)
-                .font(.system(size: 36, weight: .bold))
-                .foregroundStyle(.white)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .shadow(color: .white.opacity(0.14), radius: 12)
-            Spacer()
+            .onChange(of: text) { _, _ in
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    proxy.scrollTo("live_transcript_end", anchor: .bottom)
+                }
+            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.bottom, portraitControlsCollapsed
-                 ? 0 : portraitControlsHeight)
+        .padding(.bottom, portraitControlsCollapsed ? 0 : portraitControlsHeight)
     }
 
     @ViewBuilder
@@ -1001,7 +789,7 @@ struct PlayerScreen: View {
                     .multilineTextAlignment(.center)
                 generateButton(album: album, chapter: chapter, pm: pm)
             case .idle, .ready:
-                Text("整章转成文稿，当前句高亮跟随，点哪句跳到哪听。在线章会先低优先级下载本章音频，不抢播放；识别出的句子边生成边显示。")
+                Text("整章转成文稿，当前句高亮跟随，点哪句跳到哪听。手动生成会同时下载本章音频，识别出的内容会陆续显示。")
                     .font(.subheadline)
                     .foregroundStyle(.white.opacity(0.75))
                     .multilineTextAlignment(.center)
@@ -1471,7 +1259,7 @@ struct PlayerScreen: View {
         .padding(.horizontal, 8)
         .frame(minWidth: 44, minHeight: 44)
         .accessibilityHidden(true)
-        .overlay { RoutePickerButton(accessibilityName: "输出设备 \(routeName)") }
+        .overlay { RoutePickerButton(accessibilityName: "输出设备 \(routeName)", onWillPresent: { pm?.refreshSystemNowPlaying() }) }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("输出设备 \(routeName)")
         .accessibilityIdentifier("player_route")
@@ -1975,6 +1763,7 @@ private struct SystemVolumeBridge: UIViewRepresentable {
 /// Coda AnchoredAirPlayPicker：全标签可点、能力检测、系统选择器回退及退出清理。
 private struct RoutePickerButton: UIViewRepresentable {
     let accessibilityName: String
+    var onWillPresent: () -> Void = {}
 
     final class PickerView: UIView {
         let button = UIButton(type: .custom)
@@ -2009,11 +1798,13 @@ private struct RoutePickerButton: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, AVRoutePickerViewDelegate {
+        var onWillPresent: () -> Void = {}
         private var controls: NSObject?
         weak var picker: PickerView?
 
         @objc func showPicker(_ sender: UIButton) {
             guard controls == nil, let picker, picker.window != nil else { return }
+            onWillPresent()
             guard let controlsType = NSClassFromString("MPMediaControls") as? NSObject.Type else {
                 showFallback(in: picker)
                 return
@@ -2062,12 +1853,14 @@ private struct RoutePickerButton: UIViewRepresentable {
     func makeUIView(context: Context) -> PickerView {
         let view = PickerView()
         context.coordinator.picker = view
+        context.coordinator.onWillPresent = onWillPresent
         view.fallback.delegate = context.coordinator
         view.button.addTarget(context.coordinator, action: #selector(Coordinator.showPicker(_:)), for: .touchUpInside)
         return view
     }
     func updateUIView(_ view: PickerView, context: Context) {
         view.button.accessibilityLabel = accessibilityName
+        context.coordinator.onWillPresent = onWillPresent
     }
     static func dismantleUIView(_ view: PickerView, coordinator: Coordinator) {
         coordinator.dismiss()
