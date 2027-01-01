@@ -1,4 +1,60 @@
 import Foundation
+import SwiftData
+
+/// Coda PlaybackState's complete-session checkpoint, adapted to Juting history.
+/// A small atomic file is committed before the asynchronous SwiftData write.
+struct PlaybackCheckpoint: Codable {
+    let album: Album
+    let chapterIndex: Int
+    let chapterTitle: String
+    let positionMs: Int64
+    let durationMs: Int64
+    let updatedAt: Int64
+
+    static var fileURL: URL {
+        URL.applicationSupportDirectory.appendingPathComponent("PlaybackCheckpoint.json")
+    }
+
+    func save(to url: URL = Self.fileURL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(self).write(to: url, options: .atomic)
+    }
+
+    static func discard(bookKey: String? = nil) {
+        if let bookKey {
+            guard let data = try? Data(contentsOf: fileURL),
+                  let saved = try? JSONDecoder().decode(Self.self, from: data),
+                  saved.album.listeningKey == bookKey else { return }
+        }
+        try? FileManager.default.removeItem(at: fileURL)
+    }
+
+    @MainActor static func restore(into context: ModelContext, from url: URL = fileURL) throws {
+        guard let data = try? Data(contentsOf: url),
+              let saved = try? JSONDecoder().decode(Self.self, from: data),
+              (0...31_536_000_000).contains(saved.positionMs),
+              (0...31_536_000_000).contains(saved.durationMs),
+              saved.chapterIndex >= 0, saved.updatedAt >= 0 else { return }
+        let source = saved.album.source, id = saved.album.albumId
+        var query = FetchDescriptor<HistoryModel>(predicate: #Predicate { $0.src == source && $0.albumId == id })
+        query.fetchLimit = 1
+        if let row = try context.fetch(query).first {
+            guard saved.updatedAt > row.updatedAt else { return }
+            row.chapterIdx = saved.chapterIndex
+            row.chapterTitle = saved.chapterTitle
+            row.positionMs = saved.positionMs
+            row.durationMs = saved.durationMs
+            row.updatedAt = saved.updatedAt
+        } else {
+            context.insert(HistoryModel(src: source, albumId: id, albumTitle: saved.album.title,
+                coverUrl: saved.album.coverUrl, chapterIdx: saved.chapterIndex,
+                chapterTitle: saved.chapterTitle, positionMs: saved.positionMs,
+                durationMs: saved.durationMs, detailPath: saved.album.detailPath, updatedAt: saved.updatedAt))
+        }
+        do { try context.save() }
+        catch { context.rollback(); throw error }
+    }
+}
 
 /// 书架恢复播放的队列重建（build 20 必修 2）：
 /// 旧实现给 playQueue 传单章数组，恢复后上/下一章失效，需重开专辑。
