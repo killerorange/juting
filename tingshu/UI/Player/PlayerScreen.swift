@@ -1,3 +1,4 @@
+import AVFoundation
 import MediaPlayer
 import SwiftUI
 import UIKit
@@ -30,6 +31,9 @@ struct PlayerScreen: View {
     /// 自动下载后续章（v1.3.0 从设置页迁入播放页…菜单，设置页不重复）。
     @AppStorage(AutoDownloadSettings.enabledKey) private var autoDownloadNext = false
     @AppStorage(AutoDownloadSettings.countKey) private var autoDownloadCount = 5
+    /// 全屏下滑收起跟手位移（只挂顶部把手区，防与文稿滚动/滑杆打架）。
+    @State private var dragOffset: CGFloat = 0
+    @State private var routeName = "iPhone"
 
     private var pm: PlaybackManager? { container?.playbackManager }
     private var bookKey: String { pm?.currentAlbum?.listeningKey ?? "" }
@@ -51,6 +55,7 @@ struct PlayerScreen: View {
             ZStack {
                 blurredBackground(size: geo.size)
                 VStack(spacing: 0) {
+                    dragHandle
                     if showTranscriptPage {
                         transcriptHeader
                         transcriptBody
@@ -77,8 +82,9 @@ struct PlayerScreen: View {
                     bottomRow
                 }
                 .padding(.horizontal, 24)
-                .padding(.top, 10)
-                .padding(.bottom, 14)
+                .padding(.top, 2)
+                .padding(.bottom, 10)
+                .offset(y: dragOffset)
                 .frame(width: geo.size.width, height: geo.size.height)
             }
             .frame(width: geo.size.width, height: geo.size.height)
@@ -106,8 +112,15 @@ struct PlayerScreen: View {
         }
         .task(id: favoriteKey) { await refreshFavorite() }
         .onAppear {
+            routeName = AVAudioSession.sharedInstance().currentRoute
+                .outputs.first?.portName ?? "iPhone"
             Task { await refreshFavorite() }
             autoGenerateTranscriptIfDownloaded()
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: AVAudioSession.routeChangeNotification)) { _ in
+            routeName = AVAudioSession.sharedInstance().currentRoute
+                .outputs.first?.portName ?? "iPhone"
         }
         .onChange(of: transcriptKey) { _, _ in
             autoGenerateTranscriptIfDownloaded()
@@ -161,6 +174,35 @@ struct PlayerScreen: View {
         }
     }
 
+    /// 顶部拖拽横条（照 Coda）：点按或下滑收起；手势只挂把手区。
+    private var dragHandle: some View {
+        Capsule()
+            .fill(.white.opacity(0.45))
+            .frame(width: 44, height: 5)
+            .frame(maxWidth: .infinity)
+            .frame(height: 26)
+            .contentShape(Rectangle())
+            .onTapGesture { dismiss() }
+            .gesture(
+                DragGesture(minimumDistance: 4)
+                    .onChanged { value in
+                        dragOffset = max(0, value.translation.height)
+                    }
+                    .onEnded { value in
+                        if value.translation.height > 110
+                            || value.predictedEndTranslation.height > 220 {
+                            dismiss()
+                        } else {
+                            withAnimation(.spring(response: 0.32,
+                                                  dampingFraction: 0.85)) {
+                                dragOffset = 0
+                            }
+                        }
+                    })
+            .accessibilityLabel("收起播放页")
+            .accessibilityIdentifier("player_collapse")
+    }
+
     // MARK: - 背景（参照 Coda NowPlayingFluidBackground 的封面模糊思路，
     // 本地用静态高斯模糊+深色遮罩保文字可读，不跑流体动画省电）
 
@@ -196,17 +238,6 @@ struct PlayerScreen: View {
         let coverSize = min(320, availableSize.width - 48,
                             max(180, availableSize.height * 0.36))
         return VStack(spacing: 0) {
-            HStack {
-                Button { dismiss() } label: {
-                    Image(systemName: "chevron.down")
-                        .font(.title3.weight(.semibold))
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("收起播放页")
-                .accessibilityIdentifier("player_collapse")
-                Spacer()
-            }
             Spacer(minLength: 8)
             CoverImage(url: pm?.coverUrl, size: coverSize,
                        source: pm?.currentAlbum?.source)
@@ -309,24 +340,53 @@ struct PlayerScreen: View {
         }
     }
 
-    /// 文稿三行：上一句淡、当前句大而亮（最多两行）、下一句淡；点句跳转。
+    /// 文稿歌词式（参照 Coda AppleMusicLyricsColumn / MeloX 滚动动效思路，
+    /// GPL-3.0 与本仓 AGPL 兼容；实现为本地重写）：多行可见、上下渐隐、
+    /// 当前句大而亮带微光、非当前句按距离变淡微糊、长句按标点细切分
+    /// 显示（时间按字数在句内分配）、换句平滑滚动、点句跳转。
     private func threeLineSentences(document: TranscriptDocument,
                                     pm: PlaybackManager) -> some View {
+        let lines = Self.displayLines(document.sentences)
         let currentIndex = TranscriptLogic.sentenceIndex(
-            atMs: pm.currentPositionMs, sentences: document.sentences) ?? 0
-        return VStack(spacing: 18) {
-            Spacer()
-            sentenceLine(document: document, index: currentIndex - 1,
-                         pm: pm, current: false)
-            sentenceLine(document: document, index: currentIndex,
-                         pm: pm, current: true)
-            sentenceLine(document: document, index: currentIndex + 1,
-                         pm: pm, current: false)
-            Spacer()
+            atMs: pm.currentPositionMs, sentences: lines) ?? 0
+        return VStack(spacing: 0) {
+            GeometryReader { geo in
+                ScrollViewReader { proxy in
+                    ScrollView(showsIndicators: false) {
+                        LazyVStack(alignment: .leading, spacing: 24) {
+                            Color.clear.frame(height: geo.size.height * 0.38)
+                            ForEach(Array(lines.enumerated()), id: \.element.id) { index, line in
+                                lyricRow(line: line, index: index,
+                                         currentIndex: currentIndex, pm: pm)
+                            }
+                            Color.clear.frame(height: geo.size.height * 0.42)
+                        }
+                    }
+                    .mask {
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0),
+                                .init(color: .black, location: 0.14),
+                                .init(color: .black, location: 0.86),
+                                .init(color: .clear, location: 1),
+                            ],
+                            startPoint: .top, endPoint: .bottom)
+                    }
+                    .onAppear {
+                        proxy.scrollTo(lines[currentIndex].id, anchor: .center)
+                    }
+                    .onChange(of: currentIndex) { _, newIndex in
+                        withAnimation(.spring(response: 0.55,
+                                              dampingFraction: 0.86)) {
+                            proxy.scrollTo(lines[newIndex].id, anchor: .center)
+                        }
+                    }
+                }
+            }
             HStack {
                 Text("本文稿由AI生成")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.55))
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.45))
                 Spacer()
                 Button("重新生成") {
                     if let album = pm.currentAlbum, let chapter = currentChapter {
@@ -335,67 +395,135 @@ struct PlayerScreen: View {
                             position: pm.currentChapterIdx)
                     }
                 }
-                .font(.caption)
-                .foregroundStyle(.white.opacity(0.8))
+                .font(.caption2)
+                .foregroundStyle(.white.opacity(0.65))
                 .accessibilityIdentifier("transcript_regenerate")
             }
+            .padding(.top, 6)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("transcript_card")
     }
 
-    @ViewBuilder
-    private func sentenceLine(document: TranscriptDocument, index: Int,
-                              pm: PlaybackManager, current: Bool) -> some View {
-        if document.sentences.indices.contains(index) {
-            let sentence = document.sentences[index]
-            Button { pm.seek(to: sentence.startMs) } label: {
-                Text(sentence.text)
-                    .font(current ? .title2.weight(.bold) : .body)
-                    .foregroundStyle(current ? .white : .white.opacity(0.5))
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("transcript_sentence_\(sentence.id)")
-        } else {
-            // 首尾句占位保三行高度稳定，切换时不跳。
-            Text(" ")
-                .font(current ? .title2.weight(.bold) : .body)
-                .lineLimit(2)
+    private func lyricRow(line: TranscriptSentence, index: Int,
+                          currentIndex: Int, pm: PlaybackManager) -> some View {
+        let distance = index - currentIndex
+        let isCurrent = distance == 0
+        let opacity: Double = isCurrent ? 1
+            : distance < 0 ? 0.30
+            : max(0.30, 0.58 - Double(abs(distance)) * 0.055)
+        return Button { pm.seek(to: line.startMs) } label: {
+            Text(line.text)
+                .font(.system(size: 26, weight: .bold))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityHidden(true)
+                .opacity(opacity)
+                .scaleEffect(isCurrent ? 1 : 0.98, anchor: .leading)
+                .blur(radius: isCurrent ? 0 : min(2.2, CGFloat(abs(distance)) * 0.45))
+                .shadow(color: .white.opacity(isCurrent ? 0.16 : 0),
+                        radius: isCurrent ? 12 : 0)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .id(line.id)
+        .accessibilityIdentifier("transcript_sentence_\(line.id)")
     }
 
-    /// 无文稿但实时字幕开着：同样三行呈现最近识别结果。
+    /// 长句按标点细切分显示：每片不超过约 18 字，时间按字数在原句
+    /// 时间窗内单调分配（只影响显示高亮，点句跳片首）。
+    static func displayLines(_ sentences: [TranscriptSentence])
+        -> [TranscriptSentence] {
+        var result: [TranscriptSentence] = []
+        var nextId = 0
+        for sentence in sentences {
+            let pieces = splitPieces(sentence.text)
+            guard pieces.count > 1 else {
+                result.append(TranscriptSentence(
+                    id: nextId, startMs: sentence.startMs,
+                    endMs: sentence.endMs, text: sentence.text))
+                nextId += 1
+                continue
+            }
+            let totalChars = max(1, pieces.reduce(0) { $0 + $1.count })
+            let span = max(0, sentence.endMs - sentence.startMs)
+            var consumed = 0
+            for piece in pieces {
+                let start = sentence.startMs
+                    + span * Int64(consumed) / Int64(totalChars)
+                consumed += piece.count
+                let end = sentence.startMs
+                    + span * Int64(consumed) / Int64(totalChars)
+                result.append(TranscriptSentence(
+                    id: nextId, startMs: start, endMs: end, text: piece))
+                nextId += 1
+            }
+        }
+        return result
+    }
+
+    private static func splitPieces(_ text: String) -> [String] {
+        let breaks: Set<Character> = ["，", ",", "、", "；", ";", "：", ":",
+                                      "。", "！", "？", "…"]
+        var pieces: [String] = []
+        var current = ""
+        for ch in text {
+            current.append(ch)
+            if breaks.contains(ch), current.count >= 8 {
+                pieces.append(current)
+                current = ""
+            } else if current.count >= 20 {
+                pieces.append(current)
+                current = ""
+            }
+        }
+        if !current.isEmpty { pieces.append(current) }
+        // 尾片太短并入前片，避免一行两三个字。
+        if pieces.count > 1, let last = pieces.last, last.count < 5 {
+            pieces[pieces.count - 2] += last
+            pieces.removeLast()
+        }
+        return pieces.map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// 无文稿但实时字幕开着：歌词式多行呈现最近识别结果。
     private func liveSubtitleLines(pm: PlaybackManager) -> some View {
         let engine = pm.subtitles
-        let previous = engine.lines.dropLast().last?.text ?? ""
+        let history = engine.lines.suffix(6).map(\.text)
         let current = engine.partial.isEmpty
-            ? (engine.lines.last?.text ?? engine.statusText ?? "正在识别…")
-            : engine.partial
-        return VStack(spacing: 18) {
+            ? (engine.statusText ?? "正在识别…") : engine.partial
+        return VStack(alignment: .leading, spacing: 24) {
             Spacer()
-            Text(previous.isEmpty ? " " : previous)
-                .font(.body)
-                .foregroundStyle(.white.opacity(0.5))
-                .lineLimit(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            ForEach(Array(history.enumerated()), id: \.offset) { idx, text in
+                Text(text)
+                    .font(.system(size: 26, weight: .bold))
+                    .foregroundStyle(.white.opacity(
+                        0.30 + 0.28 * Double(idx + 1) / Double(max(1, history.count))))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             Text(current)
-                .font(.title2.weight(.bold))
-                .lineLimit(2)
+                .font(.system(size: 26, weight: .bold))
+                .foregroundStyle(.white)
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            Text(" ")
-                .font(.body)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityHidden(true)
+                .shadow(color: .white.opacity(0.16), radius: 12)
             Spacer()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .mask {
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0),
+                    .init(color: .black, location: 0.14),
+                    .init(color: .black, location: 0.86),
+                    .init(color: .clear, location: 1),
+                ],
+                startPoint: .top, endPoint: .bottom)
+        }
     }
 
     @ViewBuilder
@@ -590,7 +718,7 @@ struct PlayerScreen: View {
                 .foregroundStyle(.white)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
-                .background(.white.opacity(0.22), in: Capsule())
+                .overlay { Capsule().strokeBorder(.white.opacity(0.4), lineWidth: 1) }
                 .contentShape(Capsule())
         }
         .disabled(pm == nil)
@@ -755,12 +883,19 @@ struct PlayerScreen: View {
     /// 底行：左 iPhone 输出（AirPlay 路由），右三图标本章小结/目录/文稿。
     private var bottomRow: some View {
         HStack(spacing: 0) {
-            RoutePickerButton()
-                .frame(width: 44, height: 44)
-                .accessibilityLabel("输出设备")
-                .accessibilityIdentifier("player_route")
+            HStack(spacing: 6) {
+                RoutePickerButton()
+                    .frame(width: 30, height: 44)
+                Text(routeName)
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.9))
+                    .lineLimit(1)
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("输出设备 \(routeName)")
+            .accessibilityIdentifier("player_route")
             Spacer()
-            bottomIcon("text.book.closed", label: "本章小结",
+            bottomIcon("text.bubble", label: "本章小结",
                        identifier: "player_summary", active: false) {
                 activeSheet = .summary
             }
@@ -768,7 +903,7 @@ struct PlayerScreen: View {
                        identifier: "player_chapters", active: false) {
                 activeSheet = .chapters
             }
-            bottomIcon(showTranscriptPage ? "doc.text.fill" : "doc.text",
+            bottomIcon("quote.bubble",
                        label: "文稿",
                        identifier: "player_transcript",
                        active: showTranscriptPage) {
@@ -783,15 +918,12 @@ struct PlayerScreen: View {
                             identifier: String, active: Bool,
                             action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            VStack(spacing: 2) {
-                Image(systemName: symbol)
-                    .font(.title3)
-                    .foregroundStyle(active ? Color.accentColor : .white)
-                Text(label)
-                    .font(.caption2)
-                    .foregroundStyle(active ? Color.accentColor : .white.opacity(0.85))
-            }
-            .frame(width: 60, height: 50)
+            Image(systemName: symbol)
+                .font(.title3)
+                .foregroundStyle(.white)
+                .frame(width: 52, height: 44)
+                .background(active ? Color.white.opacity(0.18) : .clear,
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .contentShape(Rectangle())
         }
         .accessibilityLabel(label)
@@ -881,35 +1013,70 @@ struct PlayerScreen: View {
     }
 }
 
-/// 进度区（隔离 1Hz 刷新）：进度条 + 两端时间，倍速胶囊居中叠在进度行。
+/// 进度区（隔离 1Hz 刷新）：照 Coda NowPlayingScrubber/PlayerSlider——
+/// 细白条无圆钮（轨高 5、白 .25 底、已播纯白），拖动时显 13pt 白钮；
+/// 左已播、右剩余负时间，倍速描边胶囊居中。
 private struct PlayerProgressSection: View {
     let pm: PlaybackManager
     let speedMenu: AnyView
+    @State private var dragging = false
+    @State private var dragFraction: Double = 0
 
     init<SpeedMenu: View>(pm: PlaybackManager, speedMenu: SpeedMenu) {
         self.pm = pm
         self.speedMenu = AnyView(speedMenu)
     }
 
+    private var fraction: Double {
+        if dragging { return dragFraction }
+        guard pm.durationMs > 0 else { return 0 }
+        return min(1, max(0, Double(pm.currentPositionMs) / Double(pm.durationMs)))
+    }
+
     var body: some View {
-        VStack(spacing: 2) {
-            DotProgress(
-                value: pm.durationMs > 0
-                    ? Double(pm.currentPositionMs) / Double(pm.durationMs) : 0,
-                buffered: pm.bufferedFraction,
-                onSeek: { pct in
-                    pm.seek(to: Int64(Double(pm.durationMs) * pct))
+        VStack(spacing: 4) {
+            GeometryReader { geo in
+                let w = geo.size.width
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(.white.opacity(0.25))
+                        .frame(height: dragging ? 7 : 5)
+                    Capsule()
+                        .fill(.white)
+                        .frame(width: max(0, w * fraction),
+                               height: dragging ? 7 : 5)
+                    Circle()
+                        .fill(.white)
+                        .frame(width: 13, height: 13)
+                        .shadow(color: .black.opacity(0.3), radius: 2, y: 1)
+                        .offset(x: min(max(0, w * fraction - 6.5), w - 13))
+                        .opacity(dragging ? 1 : 0)
                 }
-            )
-            .frame(height: 36)
+                .frame(maxHeight: .infinity, alignment: .center)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { g in
+                            dragging = true
+                            dragFraction = min(1, max(0, g.location.x / w))
+                        }
+                        .onEnded { g in
+                            let final = min(1, max(0, g.location.x / w))
+                            dragFraction = final
+                            dragging = false
+                            pm.seek(to: Int64(Double(pm.durationMs) * final))
+                        })
+                .animation(.easeOut(duration: 0.15), value: dragging)
+            }
+            .frame(height: 28)
             ZStack {
                 HStack {
-                    Text(formatMs(pm.currentPositionMs))
+                    Text(formatMs(displayedPositionMs))
                         .font(.caption).monospacedDigit()
                         .foregroundStyle(.white.opacity(0.8))
                         .accessibilityIdentifier("player_time_label")
                     Spacer()
-                    Text(formatMs(pm.durationMs))
+                    Text("-" + formatMs(max(0, pm.durationMs - displayedPositionMs)))
                         .font(.caption).monospacedDigit()
                         .foregroundStyle(.white.opacity(0.8))
                 }
@@ -918,24 +1085,148 @@ private struct PlayerProgressSection: View {
         }
     }
 
+    private var displayedPositionMs: Int64 {
+        dragging ? Int64(Double(pm.durationMs) * dragFraction)
+            : pm.currentPositionMs
+    }
+
     private func formatMs(_ ms: Int64) -> String {
         let sec = ms / 1000
         return String(format: "%02d:%02d", sec / 60, sec % 60)
     }
 }
 
-/// 系统音量条（参照 Coda IOSSystemVolumeSlider：MPVolumeView 拥有滑块
-/// 本体与手势，SwiftUI 只做容器；隐藏路由钮，路由走底行输出钮）。
+/// 系统音量条（照 Coda IOSSystemVolumeSlider/CompactVolumeView，AGPL）：
+/// MPVolumeView 拥有滑块本体与手势，轨道图透明、自绘细白 rail，
+/// 钮常态隐藏、按压高亮时显 13pt 白钮；KVO outputVolume 同步 rail。
 private struct SystemVolumeSlider: UIViewRepresentable {
-    func makeUIView(context: Context) -> MPVolumeView {
-        let view = MPVolumeView(frame: .zero)
-        view.showsRouteButton = false
-        view.tintColor = .white
-        return view
+    func makeUIView(context: Context) -> CompactVolumeView {
+        CompactVolumeView()
     }
 
-    func updateUIView(_ uiView: MPVolumeView, context: Context) {
-        uiView.tintColor = .white
+    func updateUIView(_ uiView: CompactVolumeView, context: Context) {}
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: CompactVolumeView,
+                      context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? 200, height: proposal.height ?? 32)
+    }
+
+    final class CompactVolumeView: MPVolumeView {
+        private static let thumbInset: CGFloat = 3
+        private static var thumbWidth: CGFloat { 13 + thumbInset * 2 }
+        private let rail = UIView()
+        private let trackLayer = CALayer()
+        private let fillLayer = CALayer()
+        private weak var trackedSlider: UISlider?
+        private var volumeObservation: NSKeyValueObservation?
+        private var lastSliderChange = Date.distantPast
+
+        init() {
+            super.init(frame: CGRect(x: 0, y: 0, width: 200, height: 32))
+            backgroundColor = .clear
+            showsRouteButton = false
+            showsVolumeSlider = true
+            rail.isUserInteractionEnabled = false
+            rail.backgroundColor = .clear
+            trackLayer.backgroundColor = UIColor.white
+                .withAlphaComponent(0.25).cgColor
+            fillLayer.backgroundColor = UIColor.white.cgColor
+            rail.layer.addSublayer(trackLayer)
+            rail.layer.addSublayer(fillLayer)
+            addSubview(rail)
+            applyStyle()
+            volumeObservation = AVAudioSession.sharedInstance()
+                .observe(\.outputVolume, options: [.new]) { [weak self] _, _ in
+                    DispatchQueue.main.async { self?.updateRail() }
+                }
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func volumeSliderRect(forBounds bounds: CGRect) -> CGRect {
+            bounds.insetBy(dx: -Self.thumbWidth / 2, dy: 0)
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            sendSubviewToBack(rail)
+            rail.frame = bounds
+            if let slider = volumeSlider, slider !== trackedSlider {
+                trackedSlider = slider
+                slider.addTarget(self, action: #selector(sliderValueChanged),
+                                 for: .valueChanged)
+                slider.accessibilityLabel = "音量"
+            }
+            updateRail()
+        }
+
+        private func applyStyle() {
+            let clearTrack = Self.clearTrackImage()
+            let thumb = Self.thumbImage(visible: true)
+            let hiddenThumb = Self.thumbImage(visible: false)
+            for state: UIControl.State in [.normal, .highlighted, .disabled] {
+                setMinimumVolumeSliderImage(clearTrack, for: state)
+                setMaximumVolumeSliderImage(clearTrack, for: state)
+                setVolumeThumbImage(state == .highlighted ? thumb : hiddenThumb,
+                                    for: state)
+            }
+            volumeSlider?.accessibilityLabel = "音量"
+            setNeedsLayout()
+        }
+
+        private var volumeSlider: UISlider? {
+            subviews.compactMap { $0 as? UISlider }.first
+        }
+
+        @objc private func sliderValueChanged() {
+            lastSliderChange = Date()
+            updateRail()
+        }
+
+        private func updateRail() {
+            let width = bounds.width
+            let height: CGFloat = 5
+            let y = (bounds.height - height) / 2
+            let value: Float
+            if let slider = volumeSlider,
+               slider.isTracking || Date().timeIntervalSince(lastSliderChange) < 0.5 {
+                let span = slider.maximumValue - slider.minimumValue
+                value = span > 0 ? (slider.value - slider.minimumValue) / span : 0
+            } else {
+                value = AVAudioSession.sharedInstance().outputVolume
+            }
+            let fraction = CGFloat(value.isFinite ? min(max(value, 0), 1) : 0)
+            let filled = width * fraction
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            trackLayer.frame = CGRect(x: 0, y: y, width: width, height: height)
+            trackLayer.cornerRadius = height / 2
+            fillLayer.frame = CGRect(x: 0, y: y, width: filled, height: height)
+            fillLayer.cornerRadius = min(filled, height) / 2
+            fillLayer.isHidden = fraction <= 0 || filled <= 0
+            CATransaction.commit()
+        }
+
+        private static func clearTrackImage() -> UIImage {
+            UIGraphicsImageRenderer(size: CGSize(width: 3, height: 1)).image { _ in }
+                .resizableImage(withCapInsets: UIEdgeInsets(top: 0, left: 1, bottom: 0, right: 1))
+        }
+
+        private static func thumbImage(visible: Bool) -> UIImage {
+            let diameter: CGFloat = 13
+            let inset = thumbInset
+            let size = CGSize(width: diameter + inset * 2,
+                              height: diameter + inset * 2)
+            return UIGraphicsImageRenderer(size: size).image { renderer in
+                guard visible else { return }
+                renderer.cgContext.setShadow(
+                    offset: CGSize(width: 0, height: 1), blur: 2,
+                    color: UIColor.black.withAlphaComponent(0.3).cgColor)
+                UIColor.white.setFill()
+                UIBezierPath(ovalIn: CGRect(x: inset, y: inset,
+                                            width: diameter, height: diameter)).fill()
+            }
+        }
     }
 }
 
