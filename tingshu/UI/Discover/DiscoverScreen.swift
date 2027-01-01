@@ -18,6 +18,7 @@ struct DiscoverScreen: View {
     var mode: Mode = .discover
     /// v1.3.0 听书页分段内嵌（仅发现模式）：标题/导航由听书页统一提供。
     var embedded = false
+    @AppStorage("discover_grid") private var browseGrid = true
     @Environment(\.appContainer) private var appContainer
     @State private var viewModel = DiscoverViewModel()
     /// v2.5.6：默认音源改 B站，分类落其「热门推荐」（hot）。
@@ -29,9 +30,8 @@ struct DiscoverScreen: View {
     /// 原生搜索框聚焦态（.searchFocused 绑定）。只写不读，
     /// 焦点翻转不驱动页面结构变化，点结果行时结构不变。
     @FocusState private var searchFieldFocused: Bool
-    /// 首次进搜索 Tab 自动聚焦一次；之后点圆圈/取消的形变与聚焦全交系统，
-    /// 从详情返回不重复弹键盘。
-    @State private var didAutoFocusSearch = false
+    /// Focus and the search-tab morph are system-owned; returning from detail
+    /// must not schedule another keyboard animation from onAppear.
     @State private var keyword = ""
     @Query private var favorites: [FavoriteModel]
     @Query private var listened: [HistoryModel]
@@ -192,14 +192,7 @@ struct DiscoverScreen: View {
                 large: mode != .search))
             .onAppear {
                 history = historyStore.all
-                if mode == .search {
-                    if !didAutoFocusSearch {
-                        didAutoFocusSearch = true
-                        searchFieldFocused = true
-                    }
-                } else {
-                    syncSources()
-                }
+                if mode == .discover { syncSources() }
             }
         // v1.4.2 · 悦听安全验证迁移 → build 45 · 反馈 3：悦听（ytysxs）全链摘除——
         // verifyHint / verify sheet / AntibotException 闭环整体删除
@@ -553,19 +546,22 @@ struct DiscoverScreen: View {
             failedSourceFooter.padding(.horizontal).padding(.bottom, Self.searchBottomInset)
         } else {
             let groups = EditionGroup.results(searchResults, matching: submitted, preserving: openedOrder)
-            List {
+            ScrollView {
+                LazyVStack(spacing: 0) {
                 ForEach(Array(groups.enumerated()), id: \.element.id) { idx, group in
                     NavigationLink(value: group) {
                         resultLabel(group.first, versions: group.books.count)
                     }
                     .accessibilityIdentifier("discover_search_row_\(idx)")
-                    .listRowBackground(selectionBackground(lastOpenedGroup == group.id))
+                    .buttonStyle(.plain)
+                    .background(selectionBackground(lastOpenedGroup == group.id))
                 }
                 failedSourceFooter
                 searchLoadMoreFooter
             }
+                .padding(.horizontal, 8)
+            }
             .id(searchRevision)
-            .listStyle(.plain)
             .contentMargins(.bottom, Self.searchBottomInset, for: .scrollContent)
             .scrollDismissesKeyboard(.immediately)
         }
@@ -578,17 +574,20 @@ struct DiscoverScreen: View {
     }
 
     private func editionList(_ books: [Album]) -> some View {
-        List(books, id: \.listeningKey) { book in
-            NavigationLink {
-                AlbumScreen(album: book)
-                    .onAppear { lastOpenedEdition = book.listeningKey }
-            } label: {
-                resultLabel(book)
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(books, id: \.listeningKey) { book in
+                    NavigationLink {
+                        AlbumScreen(album: book)
+                            .onAppear { lastOpenedEdition = book.listeningKey }
+                    } label: { resultLabel(book) }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("discover_edition_\(book.listeningKey)")
+                    .background(selectionBackground(lastOpenedEdition == book.listeningKey))
+                }
             }
-            .accessibilityIdentifier("discover_edition_\(book.listeningKey)")
-            .listRowBackground(selectionBackground(lastOpenedEdition == book.listeningKey))
+            .padding(.horizontal, 8)
         }
-        .listStyle(.plain)
         .contentMargins(.bottom, Self.searchBottomInset, for: .scrollContent)
         .navigationTitle("选择版本")
         .navigationBarTitleDisplayMode(.inline)
@@ -607,6 +606,7 @@ struct DiscoverScreen: View {
     /// 两层是「先选类、再选项」，任意时刻只有一个分类生效。
     private var categoryBar: some View {
         VStack(spacing: 10) {
+            HStack(spacing: 8) {
             Picker("分类", selection: Binding(
                 get: { selectedGroup?.id ?? "" },
                 set: { selectGroup($0) }
@@ -616,7 +616,14 @@ struct DiscoverScreen: View {
                 }
             }
             .pickerStyle(.segmented)
-            .padding(.horizontal)
+            Button { browseGrid.toggle() } label: {
+                Image(systemName: browseGrid ? "list.bullet" : "square.grid.2x2")
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(browseGrid ? "切换列表" : "切换宫格")
+            }
+            .padding(.horizontal, 20)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -642,14 +649,9 @@ struct DiscoverScreen: View {
             Task { await loadCurrent() }
         } label: {
             Text(cat.name)
-                .font(.subheadline)
-                .fontWeight(selected ? .semibold : .regular)
-                .foregroundStyle(selected ? Color.white : Color.primary)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
-                .background(Capsule().fill(selected ? Color.accentColor : Color(.systemGray6)))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CodaCategoryChipStyle(isSelected: selected))
+        .modifier(CodaContentCrossfade(value: selected))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -660,114 +662,58 @@ struct DiscoverScreen: View {
         Task { await loadCurrent() }
     }
 
-    @ViewBuilder
     private var libraryContent: some View {
         VStack(spacing: 0) {
             categoryBar
-
-            if let error = viewModel.loadError, viewModel.albums.isEmpty {
-                VStack(spacing: 12) {
-                    Spacer()
-                    Text(error).foregroundStyle(.secondary)
-                    Button("重试") { Task { await loadCurrent() } }
-                    Spacer()
-                }
-                // build 45 · 反馈 4：b43 的加载错误占位区收焦挂载已删除——
-                // 全局 window 级 recognizer 兜底（sim 删除后「重试」Button 照常）。
-            } else if viewModel.albums.isEmpty
-                        && (viewModel.isLoading || !viewModel.hasLoadedOnce) {
-                // 首屏骨架：数据/缓存还没到时先占位网格，
-                // 点进发现立刻有版式，不卡白屏等网络。
-                ScrollView {
-                    BookGrid {
-                        ForEach(0..<12, id: \.self) { _ in
-                            VStack(alignment: .leading, spacing: 5) {
-                                Color(.systemGray5)
-                                    .aspectRatio(1, contentMode: .fit)
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                                RoundedRectangle(cornerRadius: 4)
-                                    .fill(Color(.systemGray5))
-                                    .frame(height: 14)
-                                RoundedRectangle(cornerRadius: 4)
-                                    .fill(Color(.systemGray6))
-                                    .frame(width: 64, height: 11)
-                            }
+            // One scroll container survives refresh/loading/footer changes.
+            ScrollView {
+                VStack(spacing: 0) {
+                    if let error = viewModel.loadError, viewModel.albums.isEmpty {
+                        VStack(spacing: 12) {
+                            Text(error).foregroundStyle(.secondary)
+                            Button("重试") { Task { await loadCurrent() } }
+                        }.padding(20)
+                    } else if viewModel.albums.isEmpty && (viewModel.isLoading || !viewModel.hasLoadedOnce) {
+                        ProgressView().frame(maxWidth: .infinity, minHeight: 64)
+                    } else {
+                        DiscoverBookCollection(albums: viewModel.albums, grid: browseGrid,
+                            showsRanks: selectedGroupId == "rank") {
+                            Task { await viewModel.loadMore() }
                         }
                     }
-                    .padding(.horizontal)
-                    .padding(.bottom, 96)
+                    browseFooter
                 }
-                .scrollDisabled(true)
-            } else {
-                ScrollView {
-                    BookGrid {
-                    // build 42 · 任务一：行 identifier 供 DiscoverNavigationUITests
-                    // 真实点击复现「点书不导航」——冷启动场景（用例 A）即点击
-                    // discover_album_row_0，断言 AlbumScreen 推入。
-                    ForEach(Array(viewModel.albums.enumerated()), id: \.element.id) { idx, album in
-                        NavigationLink {
-                            AlbumScreen(album: album)
-                        } label: {
-                            BookTile(book: album).equatable()
-                        }.buttonStyle(.plain)
-                        .accessibilityIdentifier("discover_album_row_\(idx)")
-                        // 橘听分页修复：靠 LazyVGrid 末尾条目出现触发加载更多。
-                        // 原 footer ProgressView.onAppear 在 ScrollView 里时机不可靠
-                        // （首屏即触发被 isLoading guard 吞掉、滑到底不再触发），
-                        // 表现为第 1 页到底就停。提前 6 本预加载，滚动不断档。
-                        .onAppear {
-                            if idx >= viewModel.albums.count - 6 {
-                                Task { await viewModel.loadMore() }
-                            }
-                        }
-                    }
-                    }.padding(.horizontal).padding(.bottom, 96)
-                    if viewModel.loadMoreFailed {
-                        // build 24（存量 P2）：加载更多失败的轻量反馈——不弹窗打断，
-                        // 列表尾部一行提示 + 重试入口（成功后回到自动加载态）
-                        HStack(spacing: 8) {
-                            Text("加载更多失败").font(.caption).foregroundStyle(.secondary)
-                            Button("重试") { Task { await viewModel.loadMore() } }
-                                .font(.caption)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                    } else if viewModel.hasMore {
-                        // 仅作加载指示，触发靠网格末尾条目 onAppear（见上）。
-                        ProgressView()
-                            .padding(.vertical, 8)
-                    } else if !viewModel.albums.isEmpty {
-                        Text("没有更多了")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, 8)
-                    }
-                }
-                // 换分类时网格回到顶部
-                .id(selectedCategoryId)
-                // v2.4.2：下拉刷新——用户可主动更新榜单，不必等启动静默刷新。
-                .refreshable { await loadCurrent() }
-                .scrollDismissesKeyboard(.immediately)
-                // build 41：List 本体不挂手势——收焦统一由内容区外层容器级
-                // simultaneousGesture 处理（同 searchResultsContent）。
+                .padding(.bottom, 96)
+                .modifier(CodaContentCrossfade(value: viewModel.albums.isEmpty && viewModel.isLoading))
+                .modifier(CodaContentCrossfade(value: browseGrid))
             }
+            .id(selectedGroupId + "|" + selectedCategoryId)
+            .refreshable { await loadCurrent() }
+            .scrollDismissesKeyboard(.immediately)
         }
         .task {
-            if let container = appContainer {
-                viewModel.attach(apiClient: container.apiClient,
-                                 sourceRouter: container.sourceRouter)
-            }
-            // v2.1.3：改用非结构化 Task 发起首屏加载——SwiftUI `.task` 在冷启动
-            // 视图重渲染/切 Tab 时会取消其结构化 Task，连带 URLSession 请求抛
-            // URLError.cancelled(-999)，UI 显示「加载失败：cancelled」须手动重试。
-            // 非结构化 Task 不继承父取消，配合 ViewModel 的 cancelled 重试兜底。
+            guard let container = appContainer else { return }
+            viewModel.attach(apiClient: container.apiClient, sourceRouter: container.sourceRouter)
             Task {
-                if viewModel.albums.isEmpty || viewModel.loadError != nil {
-                    await loadCurrent()
-                }
+                if viewModel.albums.isEmpty || viewModel.loadError != nil { await loadCurrent() }
                 await prewarmBrowseSources()
             }
         }
+    }
+
+    private var browseFooter: some View {
+        HStack(spacing: 8) {
+            if viewModel.loadMoreFailed {
+                Text("加载更多失败").font(.caption).foregroundStyle(.secondary)
+                Button("重试") { Task { await viewModel.loadMore() } }.font(.caption)
+            } else if viewModel.isLoadingMore {
+                ProgressView()
+            } else if !viewModel.hasMore && !viewModel.albums.isEmpty {
+                Text("没有更多了").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 44)
+        .modifier(CodaContentCrossfade(value: viewModel.isLoadingMore))
     }
 
     /// build 41 · 收焦实现（build 43 沿用）：UIKit resignFirstResponder 零重渲染。
