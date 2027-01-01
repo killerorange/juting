@@ -78,6 +78,7 @@ struct ChapterListSheet: View {
     let onSelect: (Int) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var selectedGroup: Int?
+    @State private var scrollTask: Task<Void, Never>?
 
     private var currentGroup: Int {
         ChapterRanges.group(of: currentIdx, total: chapters.count)
@@ -91,21 +92,19 @@ struct ChapterListSheet: View {
 
     /// 行滚动锚：用 chapterId 而非整数下标，避免与分组胶囊等整数 id 撞名，
     /// 也与详情页目录的定位锚口径一致。
-    private func rowID(_ i: Int) -> Int64 { chapters[i].chapterId }
+    private func rowID(_ i: Int) -> String { "chapter-\(chapters[i].chapterId)-\(i)" }
 
     private func locate(_ proxy: ScrollViewProxy) {
         guard chapters.indices.contains(currentIdx) else { return }
         selectedGroup = currentGroup
+        scrollTask?.cancel()
         let target = rowID(currentIdx)
-        // 分组切换会整批换掉列表数据，同帧 scrollTo 时目标行还没生成，
-        // SwiftUI 会静默无操作（真机表现为点「定位」没反应）。
-        // 等列表重建后再滚，并补滚一次兜底懒加载行未物化。
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 80_000_000)
-            withAnimation(.easeInOut(duration: 0.3)) {
-                proxy.scrollTo(target, anchor: .center)
-            }
-            try? await Task.sleep(nanoseconds: 350_000_000)
+        scrollTask = Task { @MainActor in
+            // Lay out the bounded chapter group before one scroll, without a
+            // second animated jump racing the user's own scroll.
+            await Task.yield()
+            do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+            guard !Task.isCancelled else { return }
             proxy.scrollTo(target, anchor: .center)
         }
     }
@@ -120,8 +119,10 @@ struct ChapterListSheet: View {
                             let first = ChapterRanges.bounds(total: chapters.count, group: n).lowerBound
                             guard chapters.indices.contains(first) else { return }
                             let target = rowID(first)
-                            Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 80_000_000)
+                            scrollTask?.cancel()
+                            scrollTask = Task { @MainActor in
+                                do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+                                guard !Task.isCancelled else { return }
                                 proxy.scrollTo(target, anchor: .top)
                             }
                         }
@@ -131,7 +132,7 @@ struct ChapterListSheet: View {
                     // scrollTo 静默失效；ScrollView+LazyVStack 定位可靠。
                     ScrollView {
                         LazyVStack(spacing: 0) {
-                    ForEach(Array(indices), id: \.self) { i in
+                    ForEach(indices, id: \.self) { i in
                         let isCurrent = i == currentIdx
                         let isListened = completed.contains(chapters[i].chapterId)
                         Button {
@@ -184,6 +185,7 @@ struct ChapterListSheet: View {
                     }
                 }
                 .onAppear { locate(proxy) }
+                .onDisappear { scrollTask?.cancel() }
             }
             .navigationTitle("章节列表")
             .navigationBarTitleDisplayMode(.inline)
