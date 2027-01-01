@@ -1,5 +1,12 @@
 import SwiftUI
 
+/// 确认框里书名截断一行，避免长书名撑爆弹窗。
+func jutingTruncatedBookTitle(_ title: String, limit: Int = 18) -> String {
+    let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.count > limit else { return trimmed }
+    return String(trimmed.prefix(limit)) + "…"
+}
+
 /// 橘听「下载」：第一层按书分类列表，一行一本书（封面 + 书名 +
 /// 已下载章数/大小，不直接显示下载章节），点进该书看已下载章节列表
 /// （进度 / 失败重试 / 左滑删除 / 选择批量删除），
@@ -81,7 +88,7 @@ struct DownloadsScreen: View {
         .navigationTitle("下载")
         .navigationBarTitleDisplayMode(.inline)
         .confirmationDialog(
-            "删除《\(bookToDelete?.album.title ?? "")》的全部下载？",
+            "删除全部下载？",
             isPresented: Binding(
                 get: { bookToDelete != nil },
                 set: { if !$0 { bookToDelete = nil } }),
@@ -95,7 +102,7 @@ struct DownloadsScreen: View {
             }
             Button("取消", role: .cancel) { bookToDelete = nil }
         } message: {
-            Text("该书 \(bookToDelete?.records.count ?? 0) 章的下载文件会一并删除，删除后无法恢复。正在下载的章节会取消下载。")
+            Text("《\(jutingTruncatedBookTitle(bookToDelete?.album.title ?? ""))》共 \(bookToDelete?.records.count ?? 0) 章的下载文件会一并删除，删除后无法恢复。正在下载的章节会取消下载。")
         }
     }
 
