@@ -493,7 +493,7 @@ struct ListeningTrendScreen: View {
         await withTaskGroup(of: (String, UIImage?).self) { group in
             for (key, url, source) in requests {
                 group.addTask {
-                    (key, await CoverImageCache.shared.image(for: url, source: source))
+                    (key, await CoverImageCache.shared.image(for: url, source: source, pixelSize: 160))
                 }
             }
             for await (key, image) in group { images[key] = image }
