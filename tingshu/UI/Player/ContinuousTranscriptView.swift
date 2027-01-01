@@ -137,11 +137,11 @@ final class ContinuousTranscriptScrollView: UIScrollView, UIScrollViewDelegate {
     private var movement: Movement?
     private var refreshing = false
     private var lastOffset: CGFloat = 0
-    private var downwardDistance: CGFloat = 0
+    private var visibilityTracker = LyricsScrollInterfaceVisibilityTracker()
     private var controlsVisible = true
     private var lastActiveSentence: Int?
     private var lastBrowsing = false
-    private var trackingHeight: CGFloat = 0
+    private var trackingViewport = CGSize.zero
 
     init() {
         super.init(frame: .zero)
@@ -172,12 +172,17 @@ final class ContinuousTranscriptScrollView: UIScrollView, UIScrollViewDelegate {
         let old = self.inputs
         self.inputs = inputs
         controlsVisible = inputs.controlsVisible
+        if old?.controlsVisible != inputs.controlsVisible {
+            visibilityTracker.begin(isInterfaceVisible: controlsVisible)
+        }
         if old?.presented != inputs.presented {
             needsFollow = true
             setNeedsLayout()
         }
         if old?.bottomOverlayHeight != inputs.bottomOverlayHeight {
-            needsFollow = true; setNeedsLayout()
+            // Revealing the bar during a finger pan must not rebase scroll.
+            if !browsing { needsFollow = true }
+            setNeedsLayout()
         }
         if sentences != inputs.sentences {
             sentences = inputs.sentences; layoutDirty = true; setNeedsLayout()
@@ -412,36 +417,42 @@ final class ContinuousTranscriptScrollView: UIScrollView, UIScrollViewDelegate {
         inputs?.onSeek(sentences[sentence].startMs)
     }
     @objc private func panned(_ gesture: UIPanGestureRecognizer) {
+        if gesture.state == .began {
+            visibilityTracker.begin(isInterfaceVisible: controlsVisible)
+        } else if gesture.state == .cancelled || gesture.state == .failed {
+            visibilityTracker.end()
+            scheduleFollow()
+        }
         // At the top edge rubber-banding produces no normalized delta; honor the pull too.
         if gesture.state == .changed, !controlsVisible, gesture.translation(in: self).y > 0, contentOffset.y <= 0 {
-            controlsVisible = true; inputs?.onControlsVisibilityChange(true)
+            controlsVisible = true
+            visibilityTracker.begin(isInterfaceVisible: true)
+            inputs?.onControlsVisibilityChange(true)
         }
     }
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         browsing = true; resumeFollow?.cancel(); cancelMovement(keepCorrections: false)
-        downwardDistance = 0; lastOffset = max(0, contentOffset.y); refresh()
+        visibilityTracker.begin(isInterfaceVisible: controlsVisible)
+        lastOffset = max(0, contentOffset.y)
+        trackingViewport = bounds.size
+        refresh()
     }
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         let offset = min(max(0, contentOffset.y), max(0, contentSize.height - bounds.height))
         let delta = offset - lastOffset
         lastOffset = offset
-        if trackingHeight != visibleHeight {
-            trackingHeight = visibleHeight
+        if trackingViewport != bounds.size {
+            trackingViewport = bounds.size
             refresh()
             return
         }
         if isDragging || isDecelerating {
-            // Coda LyricsScrollInterfaceVisibilityTracker: down reveals immediately;
-            // up hides after 200pt. Automatic following never toggles controls.
-            if delta < 0 {
-                downwardDistance = 0
-                if !controlsVisible { controlsVisible = true; inputs?.onControlsVisibilityChange(true) }
-            } else if delta > 0, controlsVisible {
-                downwardDistance += delta
-                if downwardDistance >= 200 {
-                    downwardDistance = 0; controlsVisible = false; inputs?.onControlsVisibilityChange(false)
-                }
+            if let visible = visibilityTracker.update(offsetDelta: delta, hideThreshold: 200) {
+                controlsVisible = visible
+                inputs?.onControlsVisibilityChange(visible)
             }
+        } else {
+            visibilityTracker.end()
         }
         refresh()
     }
@@ -450,6 +461,7 @@ final class ContinuousTranscriptScrollView: UIScrollView, UIScrollViewDelegate {
     }
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { scheduleFollow() }
     private func scheduleFollow() {
+        visibilityTracker.end()
         resumeFollow?.cancel()
         let work = DispatchWorkItem { [weak self] in
             self?.browsing = false; self?.needsFollow = true; self?.refresh()
