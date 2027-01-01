@@ -39,6 +39,8 @@ final class DiscoverViewModel {
     var loadMoreFailed = false
     /// 首屏是否正在加载（UI 据此显示骨架占位，避免空白等待）。
     private(set) var isLoading = false
+    /// Paging is a footer state; it must not replace the filled page's container.
+    private(set) var isLoadingMore = false
     /// 是否完成过至少一次第 1 页加载（区分「还没开始」与「结果为空」）。
     private(set) var hasLoadedOnce = false
     private var currentPage = 1
@@ -231,6 +233,8 @@ final class DiscoverViewModel {
 
     func loadMore() async {
         guard let repo = repo, !isLoading, hasMore, loadError == nil else { return }
+        isLoadingMore = true
+        defer { isLoadingMore = false }
         // v2.5.7：捕获本次翻页的目标与页码；切源后旧页结果不得追加到新源列表。
         let target = currentTarget
         var page = currentPage + 1
@@ -242,6 +246,7 @@ final class DiscoverViewModel {
             // 否则末尾条目不再出现、分页会停住；最多续翻 3 页防死循环。
             var extraPages = 0
             while result.hasMore, extraPages < 3,
+                  pendingTarget == nil || pendingTarget == target,
                   result.items.allSatisfy({ item in albums.contains { $0.albumId == item.albumId } }) {
                 extraPages += 1
                 page += 1
@@ -252,6 +257,8 @@ final class DiscoverViewModel {
             guard currentTarget == target,
                   pendingTarget == nil || pendingTarget == target else {
                 isLoading = false
+                isLoadingMore = false
+                await drainPendingTarget()
                 return
             }
             // 发现页增强：翻页追加前按 albumId 去重，避免接口偶发重复条目
@@ -279,6 +286,7 @@ final class DiscoverViewModel {
             print("Discover loadMore error: \(error)")
         }
         isLoading = false
+        isLoadingMore = false
         await drainPendingTarget()
     }
 
