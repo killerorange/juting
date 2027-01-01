@@ -43,12 +43,12 @@ struct HistoryScreen: View {
                     .disabled(histories.isEmpty)
             }
         }
-        .alert("清空播放历史", isPresented: $showClearConfirm) {
-            Button("清空", role: .destructive) { clearAllHistory() }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("清空后，书架内书籍的播放进度和已听标记会保留，未加入书架的书籍将失去这些信息。")
-        }
+        .jutingDeleteConfirm(
+            isPresented: $showClearConfirm,
+            title: "清空播放历史？",
+            message: "清空后，书架内书籍的播放进度和已听标记会保留，未加入书架的书籍将失去这些信息。",
+            confirmTitle: "清空"
+        ) { clearAllHistory() }
         .alert("未能清空听书历史，请重试", isPresented: $clearFailed) {
             Button("知道了") {}
         }
