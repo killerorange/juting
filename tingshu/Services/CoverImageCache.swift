@@ -57,6 +57,17 @@ final class CoverImageCache: @unchecked Sendable {
         memory.object(forKey: url as NSURL)
     }
 
+    /// Startup-only warmup. Regular scrolling must use the memory/async path.
+    func cachedIncludingDisk(for url: URL, source: String?) -> UIImage? {
+        if let image = cached(for: url) { return image }
+        let request = Self.makeRequest(for: url, source: source)
+        guard let response = session.configuration.urlCache?.cachedResponse(for: request),
+              let image = Self.downsample(response.data) else { return nil }
+        memory.setObject(image, forKey: url as NSURL,
+                         cost: (image.cgImage?.bytesPerRow ?? 0) * (image.cgImage?.height ?? 0))
+        return image
+    }
+
     /// 取图：内存 → URLCache（含磁盘）→ 网络。
     func image(for url: URL, source: String? = nil) async -> UIImage? {
         if let hit = cached(for: url) { return hit }
