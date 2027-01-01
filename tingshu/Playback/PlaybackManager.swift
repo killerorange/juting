@@ -896,7 +896,11 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
     @ObservationIgnored private var chapterLoadCountStorage = 0
     var chapterLoadCountForTesting: Int { chapterLoadCountStorage }
 
-    var isPlaying: Bool = false
+    var isPlaying: Bool = false {
+        didSet {
+            if oldValue != isPlaying { updateNowPlaying() }
+        }
+    }
     // 锁屏与耳机的播放命令不经过 SwiftUI 页面，必须和主界面使用相同的强更状态。
     private let updateLock = NSLock()
     @ObservationIgnored private var updateRequired = false
@@ -908,6 +912,11 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
     }
 
     var currentPositionMs: Int64 = 0
+    /// 仅供当前文稿行逐帧采样；真实 AVPlayer 时钟包含倍速、暂停和缓冲停顿。
+    var transcriptPlaybackPositionMs: Double {
+        let seconds = player.currentTime().seconds
+        return seconds.isFinite ? max(0, seconds * 1000) : Double(currentPositionMs)
+    }
     /// build 57 · 复检 P2-2：本次装载传入的**目标起播位置**（毫秒，`chapterStartMs`
     /// 的原始入参：历史进度 / 0）。镜像重建按抑制态决定是否沿用它——见
     /// `mirrorRebuildStartMs(suppressed:livePositionMs:launchStartPosMs:)`。
@@ -960,6 +969,7 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
     private func applyRate() {
         guard isPlaying else { return }
         player.rate = speed
+        updateNowPlaying()
     }
 
     /// 在线流与整章下载互斥闸门。装载/播放/暂停/失败/播完都汇聚到这里，
@@ -1204,19 +1214,19 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
     }
 
     private func setupNowPlaying() {
-        let center = MPNowPlayingInfoCenter.default()
-        var info: [String: Any] = [:]
-        info[MPMediaItemPropertyTitle] = currentChapterTitle
-        info[MPMediaItemPropertyArtist] = currentAlbumTitle
-        if let nowPlayingArtwork {
-            info[MPMediaItemPropertyArtwork] = nowPlayingArtwork
-        }
-        info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? speed : 0.0
-        info[MPMediaItemPropertyPlaybackDuration] = Double(durationMs) / 1000.0
-        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = Double(currentPositionMs) / 1000.0
-        center.nowPlayingInfo = info
+        updateNowPlaying()
 
         let cmdCenter = MPRemoteCommandCenter.shared()
+        cmdCenter.playCommand.isEnabled = true
+        cmdCenter.pauseCommand.isEnabled = true
+        cmdCenter.togglePlayPauseCommand.isEnabled = true
+        cmdCenter.togglePlayPauseCommand.addTarget { [weak self] _ in
+            guard let self, !self.currentChapters.isEmpty else {
+                return .noActionableNowPlayingItem
+            }
+            self.togglePlayPause()
+            return .success
+        }
         cmdCenter.playCommand.addTarget { [weak self] _ in
             self?.play(); return .success
         }
@@ -1270,10 +1280,37 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         }
     }
 
+    /// 路由面板打开前重新发布当前书的信息；不重建播放器或重复注册遥控事件。
+    func refreshSystemNowPlaying() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.refreshSystemNowPlaying() }
+            return
+        }
+        if isPlaying { setupAudioSession() }
+        refreshNowPlayingArtwork()
+        updateNowPlaying()
+    }
+
     private func updateNowPlaying() {
-        var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
-        info[MPMediaItemPropertyTitle] = currentChapterTitle
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.updateNowPlaying() }
+            return
+        }
+        let center = MPNowPlayingInfoCenter.default()
+        guard !currentAlbumTitle.isEmpty, currentChapters.indices.contains(currentChapterIdx) else {
+            center.nowPlayingInfo = nil
+            center.playbackState = .stopped
+            return
+        }
+        // 与 Coda NowPlayingManager 一致，每次从当前媒体重建，避免继承容器/旧书信息。
+        var info: [String: Any] = [:]
+        let chapter = currentChapters[currentChapterIdx]
+        info[MPMediaItemPropertyTitle] = chapter.title.isEmpty
+            ? "第 \(currentChapterIdx + 1) 章" : chapter.title
         info[MPMediaItemPropertyArtist] = currentAlbumTitle
+        info[MPMediaItemPropertyAlbumTitle] = currentAlbumTitle
+        info[MPNowPlayingInfoPropertyMediaType] = MPNowPlayingInfoMediaType.audio.rawValue
+        info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = speed
         // artwork 只认当前书的：切书后旧图已清，不会串到新书锁屏卡。
         if let nowPlayingArtwork, artworkCoverUrl == coverUrl {
             info[MPMediaItemPropertyArtwork] = nowPlayingArtwork
@@ -1283,7 +1320,8 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
         info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? speed : 0.0
         info[MPMediaItemPropertyPlaybackDuration] = Double(durationMs) / 1000.0
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = Double(currentPositionMs) / 1000.0
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        center.nowPlayingInfo = info
+        center.playbackState = isPlaying ? .playing : .paused
     }
 
     /// 锁屏封面加载：复用 CoverImageCache（内存/磁盘/重试/证书白名单与网格封面一致）。
@@ -2586,6 +2624,7 @@ final class PlaybackManager: NSObject, @unchecked Sendable, AVAssetResourceLoade
             if offset != currentPositionMs { seek(to: offset) }
         }
         lastPause = nil
+        setupAudioSession()
         isPlaying = true
         subtitles.resume()
         // build 27：先置播放态再 applyRate（guard isPlaying 语义要求）
