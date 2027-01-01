@@ -6,6 +6,7 @@ import SwiftUI
 /// 点已下载章节离线播放（队列 = 本书已下载章节）。
 struct DownloadsScreen: View {
     @State private var bookToDelete: BookGroup?
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private var manager: ChapterDownloadManager { .shared }
 
@@ -110,7 +111,7 @@ struct DownloadsScreen: View {
                     .font(.caption)
                     .foregroundStyle(group.failedCount > 0 && group.activeCount == 0
                                      ? .red : .secondary)
-                    .lineLimit(1)
+                    .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
             }
         }
         .padding(.vertical, 2)
@@ -123,7 +124,9 @@ struct DownloadsScreen: View {
                 fromByteCount: group.totalSize, countStyle: .file))
         }
         if group.activeCount > 0 {
-            parts.append("\(group.activeCount) 章下载中")
+            parts.append(manager.isWaitingForPlayback
+                ? "\(group.activeCount) 章排队/下载，在线播放优先"
+                : "\(group.activeCount) 章排队/下载")
         } else if group.failedCount > 0 {
             parts.append("\(group.failedCount) 章失败")
         }
@@ -191,7 +194,7 @@ private struct BookDownloadsScreen: View {
             if !records.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(isSelecting ? "取消" : "选择") {
-                        withAnimation {
+                        withAnimation(CodaPageMotion.standard) {
                             isSelecting.toggle()
                             if !isSelecting { selectedIds.removeAll() }
                         }
@@ -335,8 +338,7 @@ private struct BookDownloadsScreen: View {
         switch record.state {
         case .done:
             return "已下载 · \(ByteCountFormatter.string(fromByteCount: record.fileSize, countStyle: .file))"
-        case .downloading: return "下载中"
-        case .pending: return "等待下载"
+        case .downloading, .pending: return manager.statusText(for: record)
         case .failed: return record.errorMessage ?? "下载失败"
         }
     }
