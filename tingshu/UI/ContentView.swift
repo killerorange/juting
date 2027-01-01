@@ -12,6 +12,7 @@ struct ContentView: View {
     @State private var selectedTab = 0
     @State private var showPlayer = false
     @Namespace private var playerTransition
+    @Environment(\.colorScheme) private var applicationColorScheme
     /// 选择模式（章节多选 / 下载多选）期间隐藏迷你播放条，
     /// 避免与底部操作条叠层挡行；退出选择模式由子页面恢复。
     @State private var miniPlayerHiddenForSelection = false
@@ -56,7 +57,8 @@ struct ContentView: View {
             }
         }
         .fullScreenCover(isPresented: $showPlayer) {
-            PlayerScreen()
+            PlayerScreen(sheetColorScheme: ThemeStore.colorScheme(
+                for: container?.themeStore.appliedThemeMode ?? ThemeStore.MODE_FOLLOW_SYSTEM) ?? applicationColorScheme)
                 // Coda IOSMainWindow.zoomNowPlayingRoot: system owns interactive
                 // shrink-to-mini-player dismissal, including pan cancellation.
                 .navigationTransition(.zoom(sourceID: "nowPlayingSurface", in: playerTransition))
