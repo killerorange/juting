@@ -2,13 +2,15 @@ import SwiftUI
 
 struct BookGrid<Content: View>: View {
     @Environment(\.horizontalSizeClass) private var width
-    @Environment(\.dynamicTypeSize) private var type
+    /// Coda CardGrid compact two-column/adaptive layout (Cards.swift).
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        let count = type.isAccessibilitySize ? 2 : (width == .regular ? 5 : 3)
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 16, alignment: .top),
-                                 count: count), spacing: 20) {
+        let columns: [GridItem] = width == .compact
+            ? [GridItem(.flexible(), spacing: 16, alignment: .top),
+               GridItem(.flexible(), spacing: 16, alignment: .top)]
+            : [GridItem(.adaptive(minimum: 178, maximum: 178), spacing: 16, alignment: .top)]
+        LazyVGrid(columns: columns, alignment: .leading, spacing: 24) {
             content()
         }.buttonStyle(.plain)
     }
@@ -19,8 +21,16 @@ struct BookTile: View, Equatable {
     var showSource = false
     var rank: Int? = nil
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            SquareCover(url: book.coverUrl, source: book.source)
+        // Coda CoverCardBody: cover radius22, card gap8, body medium title.
+        VStack(alignment: .leading, spacing: 8) {
+            Color.clear.aspectRatio(1, contentMode: .fit)
+                .overlay { CoverImage(url: book.coverUrl, source: book.source, cornerRadius: 22) }
+                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                }
+                .drawingGroup()
             .overlay(alignment: .topLeading) {
                 if let rank {
                     Text("\(rank)").font(.caption.bold()).foregroundStyle(.white)
@@ -29,14 +39,15 @@ struct BookTile: View, Equatable {
                         .padding(4)
                 }
             }
-            Text(book.title).font(.subheadline.weight(.semibold)).lineLimit(2)
+            Text(book.title).font(.body.weight(.medium)).lineLimit(2, reservesSpace: true)
+                .fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading)
             HStack(spacing: 3) {
                 Text(book.teller ?? book.author ?? SourceRegistry.displayName(src: book.source))
                     .lineLimit(1)
                 if let count = book.chapterCount {
                     Text("· \(count)集").lineLimit(1).layoutPriority(1)
                 }
-            }.font(.caption).foregroundStyle(.secondary)
+            }.font(.footnote).foregroundStyle(.secondary)
             if showSource || book.status == 0 || (book.source == SourceRegistry.YTYSXS && (book.playCount ?? 0) > 0) {
                 HStack(spacing: 4) {
                     if showSource, !SourceRegistry.displayName(src: book.source).isEmpty {
