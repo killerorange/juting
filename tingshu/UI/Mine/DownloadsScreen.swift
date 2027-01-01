@@ -87,22 +87,17 @@ struct DownloadsScreen: View {
         .contentMargins(.bottom, 96, for: .scrollContent)
         .navigationTitle("下载")
         .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog(
-            "删除全部下载？",
+        .jutingDeleteConfirm(
             isPresented: Binding(
                 get: { bookToDelete != nil },
                 set: { if !$0 { bookToDelete = nil } }),
-            titleVisibility: .visible
+            title: "删除全部下载？",
+            message: "《\(jutingTruncatedBookTitle(bookToDelete?.album.title ?? ""))》共 \(bookToDelete?.records.count ?? 0) 章的下载文件会一并删除，删除后无法恢复。正在下载的章节会取消下载。"
         ) {
-            Button("删除", role: .destructive) {
-                if let group = bookToDelete {
-                    manager.delete(ids: Set(group.records.map(\.id)))
-                }
-                bookToDelete = nil
+            if let group = bookToDelete {
+                manager.delete(ids: Set(group.records.map(\.id)))
             }
-            Button("取消", role: .cancel) { bookToDelete = nil }
-        } message: {
-            Text("《\(jutingTruncatedBookTitle(bookToDelete?.album.title ?? ""))》共 \(bookToDelete?.records.count ?? 0) 章的下载文件会一并删除，删除后无法恢复。正在下载的章节会取消下载。")
+            bookToDelete = nil
         }
     }
 
@@ -223,18 +218,14 @@ private struct BookDownloadsScreen: View {
         .onDisappear {
             if isSelecting { setMiniPlayerHidden(false) }
         }
-        .confirmationDialog(
-            "删除已选的 \(selectedIds.count) 章？",
-            isPresented: $showDeleteConfirm, titleVisibility: .visible
+        .jutingDeleteConfirm(
+            isPresented: $showDeleteConfirm,
+            title: "删除已选的 \(selectedIds.count) 章？",
+            message: "下载文件会一并删除，删除后无法恢复。正在下载的章节会取消下载。"
         ) {
-            Button("删除", role: .destructive) {
-                manager.delete(ids: selectedIds)
-                selectedIds.removeAll()
-                isSelecting = false
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("下载文件会一并删除，删除后无法恢复。正在下载的章节会取消下载。")
+            manager.delete(ids: selectedIds)
+            selectedIds.removeAll()
+            isSelecting = false
         }
     }
 
