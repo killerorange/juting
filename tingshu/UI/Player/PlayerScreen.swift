@@ -49,7 +49,7 @@ struct PlayerScreen: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                blurredBackground
+                blurredBackground(size: geo.size)
                 VStack(spacing: 0) {
                     if showTranscriptPage {
                         transcriptHeader
@@ -57,7 +57,7 @@ struct PlayerScreen: View {
                             .frame(maxHeight: .infinity)
                             .transition(.opacity)
                     } else {
-                        coverPage(availableHeight: geo.size.height)
+                        coverPage(availableSize: geo.size)
                             .frame(maxHeight: .infinity)
                             .transition(.opacity)
                     }
@@ -81,6 +81,8 @@ struct PlayerScreen: View {
                 .padding(.bottom, 14)
                 .frame(width: geo.size.width, height: geo.size.height)
             }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
         }
         .foregroundStyle(.white)
         .animation(.smooth(duration: 0.38), value: showTranscriptPage) // Coda PortraitPageMotion: artwork .30 / header .40
@@ -162,12 +164,16 @@ struct PlayerScreen: View {
     // MARK: - 背景（参照 Coda NowPlayingFluidBackground 的封面模糊思路，
     // 本地用静态高斯模糊+深色遮罩保文字可读，不跑流体动画省电）
 
-    private var blurredBackground: some View {
+    private func blurredBackground(size: CGSize) -> some View {
+        // v1.3.1 真机溢出修复：背景封面必须有确定尺寸。size:nil 时
+        // aspectRatio(.fill) 的真实封面图会以固有尺寸撑大 ZStack，
+        // 前景 VStack 被居中到超宽容器里整体右移（种子无封面时不复现）。
+        // 给 CoverImage 传 max(宽,高) 的方形尺寸再裁到屏幕矩形。
         ZStack {
             Color.black
-            CoverImage(url: pm?.coverUrl, size: nil,
+            CoverImage(url: pm?.coverUrl, size: max(size.width, size.height),
                        source: pm?.currentAlbum?.source)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(width: size.width, height: size.height)
                 .clipped()
                 .blur(radius: 60)
                 .saturation(1.25)
@@ -176,6 +182,8 @@ struct PlayerScreen: View {
                 colors: [.black.opacity(0.38), .black.opacity(0.55)],
                 startPoint: .top, endPoint: .bottom)
         }
+        .frame(width: size.width, height: size.height)
+        .clipped()
         .ignoresSafeArea()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
@@ -183,8 +191,10 @@ struct PlayerScreen: View {
 
     // MARK: - 封面页
 
-    private func coverPage(availableHeight: CGFloat) -> some View {
-        let coverSize = min(320, max(180, availableHeight * 0.36))
+    private func coverPage(availableSize: CGSize) -> some View {
+        // 封面尺寸按屏宽封顶：水平边距 24×2 内不溢出。
+        let coverSize = min(320, availableSize.width - 48,
+                            max(180, availableSize.height * 0.36))
         return VStack(spacing: 0) {
             HStack {
                 Button { dismiss() } label: {
@@ -212,12 +222,14 @@ struct PlayerScreen: View {
                     Text(pm?.currentAlbumTitle ?? "")
                         .font(.title3.weight(.semibold))
                         .lineLimit(1)
+                        .truncationMode(.tail)
                     Text(chapterLine)
                         .font(.subheadline)
                         .foregroundStyle(.white.opacity(0.68))
                         .lineLimit(1)
+                        .truncationMode(.tail)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 starButton
                 moreMenu
             }
@@ -265,12 +277,14 @@ struct PlayerScreen: View {
                 Text(pm?.currentAlbumTitle ?? "")
                     .font(.headline)
                     .lineLimit(1)
+                    .truncationMode(.tail)
                 Text(chapterLine)
                     .font(.subheadline)
                     .foregroundStyle(.white.opacity(0.68))
                     .lineLimit(1)
+                    .truncationMode(.tail)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             starButton
             moreMenu
         }
@@ -729,6 +743,7 @@ struct PlayerScreen: View {
                 .font(.caption)
                 .foregroundStyle(.white.opacity(0.75))
             SystemVolumeSlider()
+                .frame(maxWidth: .infinity)
                 .frame(height: 32)
             Image(systemName: "speaker.wave.3.fill")
                 .font(.caption)
