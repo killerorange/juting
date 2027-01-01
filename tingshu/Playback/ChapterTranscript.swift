@@ -2,39 +2,19 @@ import AVFoundation
 import Foundation
 import Speech
 
-/// 文稿模式（v1.2.0，仿喜马拉雅 AI 文稿）：整章提前转写、句级时间戳、
-/// 播放时当前句高亮跟随、点句跳转。与实时字幕互补：有文稿优先文稿，
-/// 无文稿保留实时字幕入口。
-///
-/// 生成路径：
-/// - 已下载章节：下载完成自动生成；打开播放页时补生成（未授权不弹窗，
-///   等用户点「生成文稿」再请求权限）。
-/// - 在线章节：用户点「生成文稿」先入现有下载队列，手动请求插队到
-///   下载队列最前，并以低优先级任务与在线流并发下载（仅此手动文稿
-///   下载例外；预缓存/自动下载仍受 v1.0.8 闸门约束不并发，防 -999
-///   的修复不回退）。低优先级让播放流优先占带宽。
-/// - 转写串行队列（一次一章，不抢 CPU/不触发系统识别并发限制），
-///   手动请求插队优先于自动生成；识别增量结果边生成边显示已识别
-///   句子，不必等整章完成。不阻塞播放；可取消（播放页取消钮、
-///   删下载连带取消并删文稿；切章只取消旧章「等下载」的在线生成，
-///   已下载章转写后台继续）。听当前章时预生成下一章（仅已下载章，
-///   自动低优先，不额外下载）。
-///
-/// 引擎：iOS 26 SpeechAnalyzer 文件分析优先（.audioTimeRange 逐词/
-/// 逐字时间戳）；不可用/模型下载失败/文件读不了时降级 SFSpeech，
-/// 按 50 秒分段导出临时音频逐段识别（单任务约 1 分钟上限），
-/// 段内时间戳加段偏移拼回整章。单段失败重试一次后跳过该段，
-/// 不让整章文稿全丢；全部为空才报失败。
-///
-/// 缓存：Application Support/Transcripts/<src>-<albumId>-<chapter>.json，
-/// 按 albumId+chapter（与下载记录同一 key 口径）。删下载连带删文稿。
-/// 数据备份不含文稿：文稿可由下载音频重新生成，且与本地下载绑定，
-/// 进备份只会产生无音频的孤儿文稿并撑大备份文件。
+/// 连续文稿：打开文稿页自动生成当前章；当前章完成后下载并预生成紧邻下一章。
+/// 下载使用既有低优先级文稿通道，一次一个；旧 N 章批量自动下载已停用。
+/// 转写仍串行，当前章优先；已识别句子持续发布，词时间保留进缓存。
+/// 引擎保持 build 26 的 SpeechAnalyzer / SFSpeech 实现与降级逻辑。
+/// 缓存：Application Support/Transcripts；可选字符时间兼容旧句级 JSON。
 struct TranscriptSentence: Codable, Equatable, Identifiable, Sendable {
     let id: Int
     let startMs: Int64
     let endMs: Int64
     let text: String
+    /// Preserve the recognizer's existing word timing through sentence grouping.
+    /// Optional for compatibility with build 26 sentence-only JSON caches.
+    var characterTimings: [TranscriptCharacterTiming]? = nil
 }
 
 struct TranscriptDocument: Codable, Equatable, Sendable {
@@ -63,7 +43,7 @@ struct TimedTranscriptText: Equatable, Sendable {
     let endMs: Int64
 }
 
-struct TranscriptCharacterTiming: Equatable, Sendable {
+struct TranscriptCharacterTiming: Codable, Equatable, Sendable {
     let startMs: Int64
     let endMs: Int64
 }
@@ -91,7 +71,8 @@ enum TranscriptLogic {
     }
 
     static func timings(for sentence: TranscriptSentence) -> [TranscriptCharacterTiming] {
-        interpolatedTimings(text: sentence.text,
+        if let timings = sentence.characterTimings, timings.count == sentence.text.count { return timings }
+        return interpolatedTimings(text: sentence.text,
                             startMs: sentence.startMs, endMs: sentence.endMs)
     }
 
@@ -175,7 +156,8 @@ enum TranscriptLogic {
             let startMs = max(chars[lo].start, sentences.last?.startMs ?? 0)
             let endMs = max(chars[hi - 1].end, startMs + 100)
             sentences.append(TranscriptSentence(
-                id: sentences.count, startMs: startMs, endMs: endMs, text: text))
+                id: sentences.count, startMs: startMs, endMs: endMs, text: text,
+                characterTimings: chars[lo..<hi].map { TranscriptCharacterTiming(startMs: $0.start, endMs: $0.end) }))
         }
 
         var i = 0
@@ -287,6 +269,51 @@ final class ChapterTranscriptManager {
     private var activeTask: Task<Void, Never>?
     /// 在线点生成等下载的轮询任务（不占转写队列）。
     private var waitingTasks: [String: Task<Void, Never>] = [:]
+    private var playbackKey: String?
+    private var nextPlaybackJob: Job?
+    private var nextRequestedKey: String?
+    private var permissionTask: Task<Void, Never>?
+
+    /// Opening the transcript is the user action. Coda loads lyrics from its
+    /// track lifecycle; this app must obtain speech permission and source audio.
+    /// Current chapter first, then exactly one following chapter (not the old N-download feature).
+    func preparePlaybackTranscripts(album: Album, chapters: [Chapter], currentPosition: Int) {
+        guard chapters.indices.contains(currentPosition) else { return }
+        let current = chapters[currentPosition]
+        let key = Self.key(album: album, chapter: current)
+        if playbackKey == key, permissionTask != nil { return }
+        chapterChanged(currentKey: key)
+        playbackKey = key
+        let nextPosition = currentPosition + 1
+        if chapters.indices.contains(nextPosition), !chapters[nextPosition].isPaid {
+            nextPlaybackJob = Job(album: album, chapter: chapters[nextPosition],
+                                  position: nextPosition, userInitiated: false)
+        } else { nextPlaybackJob = nil }
+        permissionTask?.cancel()
+        permissionTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.playbackKey == key { self.permissionTask = nil }
+            }
+            do {
+                try await self.ensureAuthorized(userInitiated: true)
+                guard !Task.isCancelled, self.playbackKey == key else { return }
+                self.request(album: album, chapter: current, position: currentPosition, userInitiated: true)
+                self.prepareNextIfReady()
+            } catch {
+                guard !Task.isCancelled, self.playbackKey == key else { return }
+                self.phases[key] = .needsPermission
+            }
+        }
+    }
+
+    private func prepareNextIfReady() {
+        guard let playbackKey, case .ready = phases[playbackKey] ?? .idle,
+              let next = nextPlaybackJob, nextRequestedKey != next.key else { return }
+        nextRequestedKey = next.key
+        request(album: next.album, chapter: next.chapter, position: next.position,
+                userInitiated: false, allowsDownload: true)
+    }
 
     init(store: TranscriptStore = .shared) {
         self.store = store
@@ -327,11 +354,11 @@ final class ChapterTranscriptManager {
         return phases[key] ?? .idle
     }
 
-    /// 请求生成文稿。userInitiated=true 为播放页点「生成文稿」
+    /// 请求生成文稿。userInitiated=true 为用户打开当前章文稿
     /// （可请求权限、可触发下载）；false 为下载完成/打开播放页自动补
-    /// （只处理已下载章，未授权不弹窗）。
+    /// （未授权不弹窗）；allowsDownload 仅供紧邻下一章的文稿准备。
     func request(album: Album, chapter: Chapter, position: Int,
-                 userInitiated: Bool) {
+                 userInitiated: Bool, allowsDownload: Bool = false) {
         let key = Self.key(album: album, chapter: chapter)
         if document(album: album, chapter: chapter) != nil {
             phases[key] = .ready
@@ -360,12 +387,12 @@ final class ChapterTranscriptManager {
             src: album.source, albumId: album.albumId,
             chapterIdx: chapter.index) != nil {
             enqueue(job)
-        } else if userInitiated {
+        } else if userInitiated || allowsDownload {
             // 在线章：先下载本章。手动文稿下载插队最前 + 低优先级并发
             // 例外（预缓存/自动下载仍受闸门约束），播放流优先占带宽。
             ChapterDownloadManager.shared.enqueue(
                 album: album, chapter: chapter, position: position,
-                priority: true, gateBypass: true)
+                priority: userInitiated, gateBypass: true)
             phases[key] = .generating(
                 progress: nil,
                 message: "正在下载本章音频（低优先级，不抢播放）…")
@@ -381,6 +408,8 @@ final class ChapterTranscriptManager {
     /// 下载完成钩子（ChapterDownloadManager.finish 成功时调用）：
     /// 已下载章自动生成文稿。
     func downloadDidFinish(album: Album, chapter: Chapter, position: Int) {
+        // A transcript download already has a waiter carrying its correct priority.
+        guard waitingTasks[Self.key(album: album, chapter: chapter)] == nil else { return }
         request(album: album, chapter: chapter, position: position,
                 userInitiated: false)
     }
@@ -388,7 +417,16 @@ final class ChapterTranscriptManager {
     /// 切章：只取消旧章「等下载」的在线生成（避免下载队列被旧需求
     /// 占用）；已下载章的转写在后台继续，转完缓存，下次打开秒出。
     func chapterChanged(currentKey: String?) {
-        for (key, task) in waitingTasks where key != currentKey {
+        if playbackKey != currentKey {
+            permissionTask?.cancel()
+            permissionTask = nil
+            playbackKey = nil
+            nextPlaybackJob = nil
+            nextRequestedKey = nil
+        }
+        let allowed = Set([currentKey, nextPlaybackJob?.key].compactMap { $0 })
+        ChapterDownloadManager.shared.retainTranscriptBypasses(keys: allowed)
+        for (key, task) in waitingTasks where !allowed.contains(key) {
             task.cancel()
             waitingTasks[key] = nil
             if case .generating = phases[key] ?? .idle {
@@ -402,6 +440,13 @@ final class ChapterTranscriptManager {
     }
 
     func cancel(key: String) {
+        ChapterDownloadManager.shared.revokeTranscriptBypass(key: key)
+        if playbackKey == key {
+            permissionTask?.cancel()
+            playbackKey = nil
+            nextPlaybackJob = nil
+            nextRequestedKey = nil
+        }
         waitingTasks[key]?.cancel()
         waitingTasks[key] = nil
         queue.removeAll { $0.key == key }
@@ -436,6 +481,10 @@ final class ChapterTranscriptManager {
         // 取消后立刻重新生成时旧任务可能还没收尾：新任务排队等它结束，
         // 不因同 key 被吞掉。正常重复请求已由 phase=.generating 挡住。
         guard !queue.contains(where: { $0.key == job.key }) else { return }
+        if job.userInitiated, let activeJob, !activeJob.userInitiated, activeJob.key != job.key {
+            // Finish cancellation before processQueue hands the recognizer to the current chapter.
+            activeTask?.cancel()
+        }
         if job.userInitiated {
             // 手动当前章插队：排在所有自动生成之前（已在转写的章不打断，
             // 打断会浪费已识别进度；手动之间保持先来后到）。
@@ -507,6 +556,7 @@ final class ChapterTranscriptManager {
                 activeJob = nil
                 activeTask = nil
             }
+            prepareNextIfReady()
             processQueue()
         }
         do {
@@ -582,7 +632,7 @@ final class ChapterTranscriptManager {
             }
             if status != .authorized { throw TranscriptError.needsPermission }
         default:
-            // 自动生成不弹窗：等用户点「生成文稿」再请求/去设置开启。
+            // 后台预生成不弹窗；用户打开文稿页时统一申请权限。
             throw TranscriptError.needsPermission
         }
     }
