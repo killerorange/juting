@@ -114,12 +114,16 @@ struct PlayerScreen: View {
                 height: geo.size.height + geo.safeAreaInsets.top
                     + geo.safeAreaInsets.bottom)
             ZStack(alignment: .top) {
-                blurredBackground(size: fullSize)
-                    .ignoresSafeArea()
                 portraitLayout(size: geo.size)
                 dismissIndicator
             }
-            .frame(width: geo.size.width)
+            // 前景只使用安全区尺寸。全屏背景不能作为 ZStack 的尺寸来源：
+            // 它比 geo.size 多出四边 insets，会让底部对齐的控制区越过可见底边。
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
+            .background {
+                blurredBackground(size: fullSize)
+                    .ignoresSafeArea()
+            }
         }
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
