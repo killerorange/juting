@@ -136,16 +136,14 @@ struct ListeningTrendScreen: View {
                 .presentationDragIndicator(.visible)
                 .presentationBackground(Color(uiColor: .systemGroupedBackground))
         }
-        .alert("删除这本书的统计记录？",
-               isPresented: Binding(get: { pendingDelete != nil },
-                                    set: { if !$0 { pendingDelete = nil } })) {
-            Button("删除", role: .destructive) {
-                if let book = pendingDelete { deleteStat(book) }
-                pendingDelete = nil
-            }
-            Button("取消", role: .cancel) { pendingDelete = nil }
-        } message: {
-            Text("「\(jutingTruncatedBookTitle(pendingDelete?.title ?? ""))」的收听时长和已听集数将从统计中移除，删除后无法恢复。")
+        .jutingDeleteConfirm(
+            isPresented: Binding(get: { pendingDelete != nil },
+                                 set: { if !$0 { pendingDelete = nil } }),
+            title: "删除这本书的统计记录？",
+            message: "《\(jutingTruncatedBookTitle(pendingDelete?.title ?? ""))》的收听时长和已听集数将从统计中移除，删除后无法恢复。"
+        ) {
+            if let book = pendingDelete { deleteStat(book) }
+            pendingDelete = nil
         }
         .onAppear { refreshTick += 1 }
         .onChange(of: period) { _, _ in offset = 0; selectedBar = nil }
