@@ -60,6 +60,8 @@ private struct CodaPressableButtonStyle: ButtonStyle {
 }
 
 struct PlayerScreen: View {
+    var sheetColorScheme: ColorScheme = .light
+    @ObservedObject private var artwork = PlayerArtworkStore.shared
     @Environment(\.appContainer) private var container
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reducePlayerMotion
@@ -75,6 +77,7 @@ struct PlayerScreen: View {
     @State private var isFavorite = false
     /// Coda showsSingleColumnLyrics：false=封面页，true=文稿页。
     @State private var showsTranscript = false
+    @State private var hasOpenedTranscript = false
     @State private var recordedError: String?
     @State private var menuMessage: String?
     @State private var routeName = "iPhone"
@@ -134,7 +137,13 @@ struct PlayerScreen: View {
                 : err.contains("网络") || err.contains("连接") ? "NETWORK" : "PLAYBACK"
             UsageTracker.shared.recordPlayFailure(code)
         }
-        .sheet(item: $activeSheet) { sheet in sheetContent(sheet) }
+        .sheet(item: $activeSheet) { sheet in
+            let appearance = ThemeStore.colorScheme(
+                for: container?.themeStore.appliedThemeMode ?? ThemeStore.MODE_FOLLOW_SYSTEM) ?? sheetColorScheme
+            sheetContent(sheet)
+                .environment(\.colorScheme, appearance)
+                .preferredColorScheme(appearance)
+        }
         .alert("提示", isPresented: Binding(
             get: { menuMessage != nil },
             set: { if !$0 { menuMessage = nil } })) {
@@ -162,7 +171,10 @@ struct PlayerScreen: View {
             prepareVisibleTranscript()
         }
         .onChange(of: showsTranscript) { _, shown in
-            if shown { prepareVisibleTranscript() }
+            if shown {
+                hasOpenedTranscript = true
+                prepareVisibleTranscript()
+            }
         }
     }
 
@@ -188,13 +200,12 @@ struct PlayerScreen: View {
     private func blurredBackground(size: CGSize) -> some View {
         ZStack {
             Color.black
-            CoverImage(url: pm?.coverUrl, size: max(size.width, size.height),
-                       source: pm?.currentAlbum?.source)
-                .frame(width: size.width, height: size.height)
-                .clipped()
-                .blur(radius: 60)
-                .saturation(1.25)
-                .scaleEffect(1.4)
+            if let image = artwork.backdrop {
+                Image(uiImage: image).resizable().aspectRatio(contentMode: .fill)
+                    .frame(width: size.width, height: size.height)
+                    .clipped()
+                    .scaleEffect(1.4)
+            }
             LinearGradient(
                 colors: [.black.opacity(0.38), .black.opacity(0.55)],
                 startPoint: .top, endPoint: .bottom)
@@ -504,8 +515,13 @@ struct PlayerScreen: View {
         let isPlaying = pm?.isPlaying ?? false
         return Rectangle().fill(.white.opacity(0.06))
             .overlay {
-                CoverImage(url: pm?.coverUrl, size: size,
-                           source: pm?.currentAlbum?.source)
+                if let image = artwork.artwork {
+                    Image(uiImage: image).resizable().aspectRatio(contentMode: .fill)
+                } else {
+                    Image(systemName: "book.closed")
+                        .font(.system(size: 48, weight: .light))
+                        .foregroundStyle(.white.opacity(0.3))
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -626,7 +642,9 @@ struct PlayerScreen: View {
                 .contentShape(Rectangle())
                 .onTapGesture { togglePortraitControlsFromTap() }
                 .accessibilityHidden(true)
-            transcriptBody
+            // Do not decode/layout a hidden chapter during the system zoom.
+            // Retain it after first opening so the cover/text morph can fade out.
+            if showsTranscript || hasOpenedTranscript { transcriptBody }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -771,19 +789,6 @@ struct PlayerScreen: View {
             Button { activeSheet = .settings } label: {
                 Label("片头片尾跳过", systemImage: "forward.end.alt")
             }
-            Button { toggleSubtitles() } label: {
-                Label((pm?.subtitles.isEnabled ?? false)
-                      ? "关闭实时字幕" : "开启实时字幕",
-                      systemImage: "captions.bubble")
-            }
-            ShareLink(item: shareText) {
-                Label("分享", systemImage: "square.and.arrow.up")
-            }
-            if isFavorite {
-                Button(role: .destructive) { toggleFavorite() } label: {
-                    Label("移出书架", systemImage: "star.slash")
-                }
-            }
         } label: {
             Image(systemName: "ellipsis")
                 .font(.title3.weight(.semibold))
@@ -799,18 +804,6 @@ struct PlayerScreen: View {
         .contentShape(Rectangle())
         .accessibilityLabel("更多操作")
         .accessibilityIdentifier("player_more")
-    }
-
-    private var shareText: String {
-        let title = pm?.currentAlbumTitle ?? ""
-        return title.isEmpty ? "推荐使用橘听" : "我在橘听听《\(title)》，推荐给你"
-    }
-
-    private func toggleSubtitles() {
-        guard let pm else { return }
-        let enable = !pm.subtitles.isEnabled
-        pm.subtitles.setEnabled(enable)
-        if enable { showsTranscript = true }
     }
 
     // MARK: - Coda NowPlayingScrubber 原样（倍速胶囊替音质胶囊：
@@ -1636,110 +1629,63 @@ private struct SystemVolumeBridge: UIViewRepresentable {
     }
 }
 
-/// Coda AnchoredAirPlayPicker：全标签可点、能力检测、系统选择器回退及退出清理。
+/// Coda AnchoredAirPlayPicker's public fallback: full-label native route picker.
 private struct RoutePickerButton: UIViewRepresentable {
     let accessibilityName: String
     var onWillPresent: () -> Void = {}
 
     final class PickerView: UIView {
+        let route = AVRoutePickerView()
         let button = UIButton(type: .custom)
-        let anchor = UIView()
-        let fallback = AVRoutePickerView()
-
         override init(frame: CGRect) {
             super.init(frame: frame)
-            overrideUserInterfaceStyle = .dark
-            anchor.isUserInteractionEnabled = false
-            fallback.tintColor = .clear
-            fallback.activeTintColor = .clear
-            fallback.prioritizesVideoDevices = false
-            fallback.isUserInteractionEnabled = false
-            fallback.accessibilityElementsHidden = true
-            addSubview(fallback)
-            addSubview(anchor)
+            route.prioritizesVideoDevices = false
+            route.tintColor = .clear
+            route.activeTintColor = .clear
+            route.accessibilityElementsHidden = true
+            addSubview(route)
             addSubview(button)
-            button.accessibilityIdentifier = "iPadAirPlayButton"
-            button.accessibilityValue = "已收起"
         }
-
-        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
+        required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
         override func layoutSubviews() {
             super.layoutSubviews()
-            fallback.frame = bounds
+            route.frame = bounds
             button.frame = bounds
-            // Point at the icon rather than the centre of the device-name label.
-            anchor.frame = CGRect(x: 0, y: 0, width: min(44, bounds.width), height: bounds.height)
         }
     }
-
     final class Coordinator: NSObject, AVRoutePickerViewDelegate {
-        var onWillPresent: () -> Void = {}
-        private var controls: NSObject?
         weak var picker: PickerView?
-
-        @objc func showPicker(_ sender: UIButton) {
-            guard controls == nil, let picker, picker.window != nil else { return }
+        var onWillPresent: () -> Void = {}
+        @objc func showPicker() {
+            guard let picker, picker.window != nil else { return }
             onWillPresent()
-            guard let controlsType = NSClassFromString("MPMediaControls") as? NSObject.Type else {
-                showFallback(in: picker)
-                return
-            }
-            let controls = controlsType.init()
-            let selectors = ["setSourceView:", "setPreferredWidth:", "setDismissHandler:", "present", "dismiss"]
-            guard selectors.allSatisfy({ controls.responds(to: NSSelectorFromString($0)) }) else {
-                showFallback(in: picker)
-                return
-            }
-            picker.layoutIfNeeded()
-            controls.setValue(picker.anchor, forKey: "sourceView")
-            controls.setValue(294.0, forKey: "preferredWidth")
-            let dismiss: @convention(block) () -> Void = { [weak self] in
-                DispatchQueue.main.async {
-                    self?.controls = nil
-                    self?.picker?.button.accessibilityValue = "已收起"
-                }
-            }
-            controls.setValue(dismiss, forKey: "dismissHandler")
-            self.controls = controls
-            controls.perform(NSSelectorFromString("present"))
-            picker.button.accessibilityValue = "已展开"
-        }
-
-        private func showFallback(in picker: PickerView) {
-            picker.fallback.subviews.compactMap { $0 as? UIButton }.first?
+            // Coda showFallback(in:): keep the picker in this view's audio context.
+            picker.route.subviews.compactMap { $0 as? UIButton }.first?
                 .sendActions(for: .touchUpInside)
         }
-
         func routePickerViewWillBeginPresentingRoutes(_ routePickerView: AVRoutePickerView) {
             picker?.button.accessibilityValue = "已展开"
         }
-
         func routePickerViewDidEndPresentingRoutes(_ routePickerView: AVRoutePickerView) {
             picker?.button.accessibilityValue = "已收起"
         }
-
-        func dismiss() {
-            controls?.perform(NSSelectorFromString("dismiss"))
-            controls = nil
-        }
     }
-
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeUIView(context: Context) -> PickerView {
         let view = PickerView()
         context.coordinator.picker = view
         context.coordinator.onWillPresent = onWillPresent
-        view.fallback.delegate = context.coordinator
-        view.button.addTarget(context.coordinator, action: #selector(Coordinator.showPicker(_:)), for: .touchUpInside)
+        view.route.delegate = context.coordinator
+        view.button.addTarget(context.coordinator, action: #selector(Coordinator.showPicker), for: .touchUpInside)
         return view
     }
     func updateUIView(_ view: PickerView, context: Context) {
-        view.button.accessibilityLabel = accessibilityName
         context.coordinator.onWillPresent = onWillPresent
+        view.button.accessibilityLabel = accessibilityName
     }
     static func dismantleUIView(_ view: PickerView, coordinator: Coordinator) {
-        coordinator.dismiss()
+        view.route.delegate = nil
+        coordinator.picker = nil
     }
 }
 
@@ -1750,7 +1696,8 @@ private struct RoutePickerButton: UIViewRepresentable {
 // 2. 动效封面（MotionCover）：Coda 专属动态封面服务，橘听无数据源，不移植。
 // 3. 文稿保留连续段落，Core Text 按实际折行缓存；不插入歌词式句间分段。
 //    字号/字重/视觉行距、未读墨色、前锋渐变与滚动弹簧取自 Coda。
-//    保留识别器既有词时间，旧句级缓存按字数和标点补时；不移植长音/glow。
+//    保留识别器既有词时间，旧句级缓存按字数和标点补时；逐字填充/抬升/glow
+//    使用 Coda KaraokeGlyphRenderer，连续段落仅提供文字与时间绑定。
 // 4. 跟随采用 Coda 行级延迟重映射与精确时间间隔弹簧；当前视觉行才重绘，
 //    其余行只做合成位移。为连续正文加行框不重叠约束，浏览停手 3 秒后恢复。
 // 5. 控制区自动隐藏：照 Coda 3 秒收起/点空白切换/分层 offset 与延迟；
