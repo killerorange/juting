@@ -220,14 +220,15 @@ private struct BookDownloadsScreen: View {
         .onDisappear {
             if isSelecting { setMiniPlayerHidden(false) }
         }
-        .jutingDeleteConfirm(
-            isPresented: $showDeleteConfirm,
-            title: "删除已选的 \(selectedIds.count) 章？",
-            message: "下载文件会一并删除，删除后无法恢复。正在下载的章节会取消下载。"
-        ) {
-            manager.delete(ids: selectedIds)
-            selectedIds.removeAll()
-            isSelecting = false
+        .alert("删除已选的 \(selectedIds.count) 章？", isPresented: $showDeleteConfirm) {
+            Button("删除", role: .destructive) {
+                manager.delete(ids: selectedIds)
+                selectedIds.removeAll()
+                isSelecting = false
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("下载文件会一并删除，删除后无法恢复。正在下载的章节会取消下载。")
         }
     }
 
