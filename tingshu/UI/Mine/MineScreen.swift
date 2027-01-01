@@ -37,18 +37,17 @@ struct MineScreen: View {
 
     /// 设置行标签：图标统一系统蓝、文字主色（照橘读设置页 Label 默认蓝图标）。
     private func settingsLabel(_ title: String, systemImage: String) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: systemImage)
-                .foregroundStyle(Color.accentColor)
-                .frame(width: 24, alignment: .center)
-            Text(title)
-                .foregroundStyle(Color.primary)
+        // Coda SettingsPageLink: native Label metrics and native Form row height.
+        Label {
+            Text(title).foregroundStyle(.primary)
+        } icon: {
+            Image(systemName: systemImage).foregroundStyle(Color.accentColor)
         }
     }
 
     var body: some View {
         NavigationStack {
-            List {
+            Form {
                 // 橘听：个人资料卡（照橘读）——Logo、名字、标语、四项数据卡。
                 Section {
                     VStack(spacing: 10) {
@@ -141,7 +140,7 @@ struct MineScreen: View {
                     .listRowInsets(EdgeInsets(top: 0, leading: 4, bottom: 8, trailing: 4))
                 }
 
-                Section("常用") {
+                Section {
                     // 橘听：外观照橘读——点行直接弹液态玻璃菜单（iOS 26 原生 Menu），
                     // 不跳子页面；选中带对勾并立即保存，翻色等菜单收起后平滑应用，
                     // 避免菜单动画中全树翻色卡顿（见 ThemeStore.appliedThemeMode）。
@@ -173,22 +172,19 @@ struct MineScreen: View {
                         HStack {
                             settingsLabel("清理缓存", systemImage: "trash.circle")
                             Spacer()
-                            VStack(alignment: .trailing, spacing: 2) {
-                                Text("当前 \(CacheCleaner.format(cacheBytes))")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                if cacheLastClearedAt > 0 {
-                                    Text("上次清理 \(Self.formatClearDate(cacheLastClearedAt)) · 释放 \(CacheCleaner.format(Int64(cacheLastFreedBytes)))")
-                                        .font(.caption2)
-                                        .foregroundStyle(.tertiary)
-                                }
-                            }
+                            Text(CacheCleaner.format(cacheBytes))
+                                .font(.subheadline).foregroundStyle(.secondary)
                         }
                         // v2.6.2：整行热区，Spacer 空白处也可点
                         .contentShape(Rectangle())
                     }
                     .tint(.secondary) // 同外观行：右侧值保持浅灰，不被根视图蓝 tint 染蓝
-                    .buttonStyle(.pressable)
+                } header: {
+                    Text("常用")
+                } footer: {
+                    if cacheLastClearedAt > 0 {
+                        Text("上次清理 \(Self.formatClearDate(cacheLastClearedAt)) · 释放 \(CacheCleaner.format(Int64(cacheLastFreedBytes)))")
+                    }
                 }
 
                 Section("数据") {
@@ -225,12 +221,18 @@ struct MineScreen: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .modifier(CodaSettingsFormStyle())
             .contentMargins(.top, 0, for: .scrollContent) // 大标题下资料卡紧贴，不留空白（照橘读设置页）
             .contentMargins(.bottom, 96, for: .scrollContent) // 迷你播放条上移后底部留白，末行不被挡
             .navigationTitle("设置")
             .tabTitleDisplayMode()
-            .onAppear {
-                cacheBytes = CacheCleaner.cacheSizeBytes()
+            .task {
+                // Folder enumeration is not part of the settings presentation frame.
+                let bytes = await Task.detached(priority: .utility) {
+                    CacheCleaner.cacheSizeBytes()
+                }.value
+                guard !Task.isCancelled else { return }
+                cacheBytes = bytes
             }
         }
         .photosPicker(
