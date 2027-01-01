@@ -40,7 +40,7 @@ final class PlayerFix6Tests: XCTestCase {
             XCTAssertLessThanOrEqual(progress, 1)
             previous = progress
         }
-        XCTAssertEqual(previous, 1)
+        XCTAssertEqual(previous, 1, accuracy: 0.000001)
     }
 
     func testRendererDoesNotInvalidateSettledOrPausedGlyphs() {
