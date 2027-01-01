@@ -244,10 +244,11 @@ final class DiscoverViewModel {
             var result = try await fetch(target: target, page: page)
             // 整页与已加载重复（去重后 0 新增）但还有下一页时自动续翻，
             // 否则末尾条目不再出现、分页会停住；最多续翻 3 页防死循环。
+            let existingIDs = Set(albums.map(\.albumId))
             var extraPages = 0
             while result.hasMore, extraPages < 3,
                   pendingTarget == nil || pendingTarget == target,
-                  result.items.allSatisfy({ item in albums.contains { $0.albumId == item.albumId } }) {
+                  result.items.allSatisfy({ existingIDs.contains($0.albumId) }) {
                 extraPages += 1
                 page += 1
                 currentPage = page
@@ -298,6 +299,7 @@ final class DiscoverViewModel {
     }
 
     private func fetch(target: LoadTarget, page: Int) async throws -> PagedResult<Album> {
+        guard let repo else { throw URLError(.resourceUnavailable) }
         // 首次进入发现页若启动预热还在跑，直接等同一请求的结果，
         // 不再重复发一遍相同请求（预热完成则走磁盘缓存秒显）。
         if page == 1, case .category(let src, let categoryId) = target,
@@ -307,9 +309,9 @@ final class DiscoverViewModel {
         }
         switch target {
         case .tingyouRank(let section):
-            return try await repo!.loadRank(section: section, page: page)
+            return try await repo.loadRank(section: section, page: page)
         case .category(let src, let categoryId):
-            let r = try await repo!.discoverCategory(src: src, categoryId: categoryId, page: page)
+            let r = try await repo.discoverCategory(src: src, categoryId: categoryId, page: page)
             return PagedResult(items: r.albums, hasMore: r.hasMore)
         }
     }
@@ -346,7 +348,13 @@ final class DiscoverViewModel {
     }
 
     private func remember(_ key: String, albums: [Album]) {
-        memoryCache[key] = albums
+        // A bounded set of first pages; do not retain every visited category.
+        if memoryCache[key] == nil, memoryCache.count >= 8,
+           let oldest = memorySavedAt.min(by: { $0.value < $1.value })?.key {
+            memoryCache[oldest] = nil
+            memorySavedAt[oldest] = nil
+        }
+        memoryCache[key] = Array(albums.prefix(90))
         memorySavedAt[key] = Date()
     }
 
@@ -379,6 +387,6 @@ final class DiscoverViewModel {
         if let urlError = error as? URLError, urlError.code == .cancelled {
             return "加载被中断，请重试"
         }
-        return "加载失败：\(error.localizedDescription)"
+        return UserFacingNetworkError.message(for: error)
     }
 }
