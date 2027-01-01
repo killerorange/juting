@@ -37,9 +37,8 @@ struct MiniPlayerBar: View {
     }
 
     var body: some View {
-        Group {
-            if hasMedia {
-                ZStack(alignment: .bottom) {
+        // 进入即显示（fix4）：不等待恢复，恢复前占位+禁用。
+        ZStack(alignment: .bottom) {
                     HStack(spacing: presentation.isInline ? 8 : 10) {
                         Button(action: onTap) {
                             HStack(spacing: presentation.isInline ? 8 : 10) {
@@ -51,12 +50,12 @@ struct MiniPlayerBar: View {
                                             radius: 4, y: 1)
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(pm?.currentAlbumTitle.isEmpty == false
-                                         ? pm!.currentAlbumTitle : "正在播放")
+                                         ? pm!.currentAlbumTitle : "未在播放")
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.primary)
                                         .lineLimit(1)
                                     if !presentation.isInline {
-                                    Text(chapterLine)
+                                    Text(chapterLine.isEmpty ? "橘听" : chapterLine)
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
@@ -69,6 +68,7 @@ struct MiniPlayerBar: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .buttonStyle(.plain)
+                        .disabled(!hasMedia)
                         .accessibilityLabel("打开播放页")
                         .accessibilityHint("打开正在播放")
 
@@ -94,6 +94,7 @@ struct MiniPlayerBar: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .disabled(!hasMedia)
                         .accessibilityLabel((pm?.isPlaying ?? false) ? "暂停" : "播放")
                         .accessibilityIdentifier("mini_play_pause")
                         if !presentation.isInline {
@@ -110,7 +111,7 @@ struct MiniPlayerBar: View {
                 }
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 8).onEnded { value in
-                        if value.translation.height < -28
+                        if hasMedia, value.translation.height < -28
                             || value.predictedEndTranslation.height < -72 {
                             onTap()
                         }
@@ -140,8 +141,6 @@ struct MiniPlayerBar: View {
                     }
                 }
                 .modifier(MiniBarBackground(draws: presentation.drawsBackground))
-            }
-        }
     }
 
     private func transportButton(_ symbol: String, label: String,
@@ -154,6 +153,7 @@ struct MiniPlayerBar: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(!hasMedia)
         .accessibilityLabel(label)
         .accessibilityIdentifier(identifier)
     }
