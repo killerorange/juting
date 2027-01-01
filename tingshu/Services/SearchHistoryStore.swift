@@ -15,7 +15,10 @@ struct SearchHistoryStore {
 
     /// 读取全部历史（队首最新）
     var all: [String] {
-        defaults.stringArray(forKey: key) ?? []
+        var seen = Set<String>()
+        return Array((defaults.stringArray(forKey: key) ?? [])
+            .map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500)) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }.prefix(Self.limit))
     }
 
     var isEmpty: Bool { all.isEmpty }
@@ -25,7 +28,7 @@ struct SearchHistoryStore {
     /// build 27：语义从「成功发起（至少一源有结果）」放宽为「提交即记」——
     /// 单源失败或全源失败的搜索词同样落库（用户复搜有记忆）。
     func add(_ rawKeyword: String) {
-        let kw = rawKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let kw = String(rawKeyword.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))
         guard !kw.isEmpty else { return }
         var list = all
         list.removeAll { $0 == kw }
