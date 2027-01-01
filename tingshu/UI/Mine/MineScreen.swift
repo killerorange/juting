@@ -361,8 +361,26 @@ extension View {
 private struct DataCardContent: View {
     let store: ListeningTimeStore?
     let shelfCount: Int
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .title) private var numberSize: CGFloat = 34
+    @ScaledMetric(relativeTo: .title) private var numberHeight: CGFloat = 40
 
     var body: some View {
+        Group {
+        if typeSize.isAccessibilitySize {
+            VStack(spacing: 16) {
+                HStack(spacing: 0) {
+                    cell(durationValue, unit: durationUnit, label: "收听时长")
+                    divider
+                    cell(compactNumber(Double(shelfCount)), unit: "本", label: "书架书籍")
+                }
+                HStack(spacing: 0) {
+                    cell(compactNumber(Double(store?.listeningDays ?? 0)), unit: "天", label: "收听天数")
+                    divider
+                    cell(compactNumber(Double(ListeningLibrary.shared.totalFinishedCount)), unit: "集", label: "已听集数")
+                }
+            }
+        } else {
         HStack(spacing: 0) {
             cell(durationValue, unit: durationUnit, label: "收听时长")
             divider
@@ -371,6 +389,8 @@ private struct DataCardContent: View {
             cell(compactNumber(Double(store?.listeningDays ?? 0)), unit: "天", label: "收听天数")
             divider
             cell(compactNumber(Double(ListeningLibrary.shared.totalFinishedCount)), unit: "集", label: "已听集数")
+        }
+        }
         }
         .padding(.vertical, 18)
         .padding(.horizontal, 8)
@@ -389,7 +409,7 @@ private struct DataCardContent: View {
         VStack(spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(value)
-                    .font(.system(size: 34, weight: .bold))
+                    .font(.system(size: numberSize, weight: .bold))
                     .monospacedDigit()
                     .lineLimit(1)
                     .minimumScaleFactor(0.5)
@@ -400,7 +420,7 @@ private struct DataCardContent: View {
                     .fixedSize(horizontal: true, vertical: false)
                     .layoutPriority(1)
             }
-            .frame(height: 40, alignment: .bottom)
+            .frame(minHeight: numberHeight, alignment: .bottom)
             Text(label)
                 .font(.caption)
                 .foregroundStyle(.secondary)
